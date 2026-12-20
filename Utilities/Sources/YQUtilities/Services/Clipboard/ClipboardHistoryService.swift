@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Rework paste planning, ordered reuse, capture decisions and durable save completion.
 
 import AppKit
 import Carbon.HIToolbox
@@ -263,43 +264,33 @@ final class ClipboardHistoryService: ObservableObject {
     /// it has always run on; only the pasteboard calls move to the lane.
     private static func plannedWrite(for list: [ClipboardHistoryEntry])
         -> ClipboardHistoryWrite? {
-        if list.count == 1, let entry = list.first {
-            switch entry.kind {
-            case .text:
-                return .text(entry.text)
+        guard let first = list.first else { return nil }
+        func single() -> ClipboardHistoryWrite? {
+            switch first.kind {
+            case .files: return files(first.filePaths)
+            case .text: return .text(first.text)
             case .image:
-                guard let name = entry.imageFile,
-                      let data = ClipboardImageStore.imageData(named: name) else { return nil }
-                // TIFF alongside PNG: some paste targets only take TIFF.
-                let tiff = NSBitmapImageRep(data: data)?.tiffRepresentation
-                return .image(png: data, tiff: tiff)
-            case .files:
-                let urls = entry.filePaths
-                    .map { URL(fileURLWithPath: $0) }
-                    .filter { FileManager.default.fileExists(atPath: $0.path) }
-                guard !urls.isEmpty else { return nil }
-                return .files(urls as [NSURL])
+                guard let name = first.imageFile, let png = ClipboardImageStore.imageData(named: name) else {
+                    return nil
+                }
+                return .image(png: png, tiff: NSBitmapImageRep(data: png)?.tiffRepresentation)
             }
         }
-
-        // Batches: an all-files selection pastes as the files themselves; a
-        // selection with images pastes as rich text with the images embedded;
-        // anything else combines as text (files contribute paths).
-        switch ClipboardHistoryBatch.pasteMode(for: list) {
-        case let .files(paths):
-            let urls = paths.map { URL(fileURLWithPath: $0) }
-                .filter { FileManager.default.fileExists(atPath: $0.path) }
-            guard !urls.isEmpty else { return nil }
-            return .files(urls as [NSURL])
-        case let .text(combined):
-            return .text(combined)
-        case let .rich(parts):
-            guard let rich = richBatchAttributedString(parts) else { return nil }
-            let plain = ClipboardHistoryBatch.richPlainText(parts)
-            return .rich(rich, plain: plain)
-        case nil:
-            guard let first = list.first else { return nil }
-            return plannedWrite(for: [first])
+        func files(_ paths: [String]) -> ClipboardHistoryWrite? {
+            let existing = paths.compactMap { path -> NSURL? in
+                let file = URL(fileURLWithPath: path)
+                return FileManager.default.fileExists(atPath: file.path) ? file as NSURL : nil
+            }
+            return existing.isEmpty ? nil : .files(existing)
+        }
+        guard list.count > 1, let mode = ClipboardHistoryBatch.pasteMode(for: list) else { return single() }
+        switch mode {
+        case .text(let value): return .text(value)
+        case .files(let paths): return files(paths)
+        case .rich(let parts):
+            return richBatchAttributedString(parts).map {
+                .rich($0, plain: ClipboardHistoryBatch.richPlainText(parts))
+            }
         }
     }
 
@@ -334,33 +325,25 @@ final class ClipboardHistoryService: ObservableObject {
     /// it was pasted in. A pinned entry keeps its place: pinned entries hold
     /// an order set by hand and the first ⌘1 to ⌘9 shortcuts.
     private func touch(_ entryIDs: [UUID]) {
-        var pasteOrder: [UUID: Int] = [:]
-        for id in entryIDs where pasteOrder[id] == nil { pasteOrder[id] = pasteOrder.count }
-        let now = Date()
-        var didUpdate = false
-        var pinned: [ClipboardHistoryEntry] = []
-        var reused: [ClipboardHistoryEntry] = []
-        var others: [ClipboardHistoryEntry] = []
-        // One pass and one assignment for the whole batch: each element write
-        // fires the entries observer, which a large selection copy must not
-        // pay per item, and moving entries one at a time would be quadratic.
-        for var entry in entries {
-            let isReused = pasteOrder[entry.id] != nil
-            if isReused {
-                entry.copiedAt = now
-                didUpdate = true
-            }
-            if entry.isPinned {
-                pinned.append(entry)
-            } else if isReused {
-                reused.append(entry)
-            } else {
-                others.append(entry)
-            }
+        let requested = Set(entryIDs)
+        guard entries.contains(where: { requested.contains($0.id) }) else { return }
+        let timestamp = Date()
+        var pins: [ClipboardHistoryEntry] = []
+        var rest: [ClipboardHistoryEntry] = []
+        var promoted: [UUID: [ClipboardHistoryEntry]] = [:]
+        for var row in entries {
+            let touched = requested.contains(row.id)
+            if touched { row.copiedAt = timestamp }
+            if row.isPinned { pins.append(row) }
+            else if touched { promoted[row.id, default: []].append(row) }
+            else { rest.append(row) }
         }
-        guard didUpdate else { return }
-        reused.sort { pasteOrder[$0.id, default: 0] < pasteOrder[$1.id, default: 0] }
-        entries = pinned + reused + others
+        // Drain each bucket once, in paste order. A repeated request ID
+        // neither duplicates a row nor changes its first position.
+        for id in entryIDs {
+            if let rows = promoted.removeValue(forKey: id) { pins.append(contentsOf: rows) }
+        }
+        entries = pins + rest
         save()
     }
 
@@ -825,119 +808,94 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     private func captureIfChanged(historyPanelClosing: Bool = false) {
-        guard isRunning, let generation = captureState.begin() else { return }
-        // On start (including stop/start during a blocked read), establish a
-        // fresh baseline before capturing. Old completions cannot consume it.
-        let baseline = captureState.needsBaseline
-        let sinceChangeCount = lastChangeCount
-        let includeImagesFiles = UserDefaults.standard.bool(
-            forKey: DefaultsKey.clipboardHistoryIncludeImagesFiles)
-        // Taken before the read, which may answer only after the panel took
-        // the keys: a copy made before it opened came from the app behind.
-        // A closing panel counts as holding them, since the click outside
-        // that closes it may already have taken them away.
-        let historyPanelIsKey = historyPanelClosing || panel?.isKeyWindow == true
-        GeneralPasteboardAccess.shared.async(timeout: Self.pasteboardTimeout, { isExpired
-            -> (changeCount: Int, content: CapturedContent?, declaredSource: String?, remote: Bool)? in
-            let changeCount = NSPasteboard.general.changeCount
-            guard !isExpired() else { return nil }
-            // Read during a baseline too, not only on a detected change: a
-            // fresh baseline (history starting to watch again, at launch or
-            // the feature toggled back on) is exactly when latestPasteboardEntry
-            // is most likely wrong — stale from before a toggle-off, or still
-            // nil right after launch even though the last real copy is still
-            // sitting there. Matched against the saved entries below.
-            let content: CapturedContent? = (baseline || changeCount != sinceChangeCount)
-                ? Self.readPasteboard(includeImagesFiles: includeImagesFiles)
-                : nil
-            return (changeCount, content,
-                    content == nil ? nil : NSPasteboard.general.string(forType: .source),
-                    content != nil && NSPasteboard.general.types?.contains(.remoteClipboard) == true)
-        }, then: { [weak self] result in
+        guard isRunning, let ticket = captureState.begin() else { return }
+        let initial = captureState.needsBaseline
+        let start = lastChangeCount
+        let includeMedia = UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryIncludeImagesFiles)
+        let panelOwnedKeys = historyPanelClosing || panel?.isKeyWindow == true
+        typealias Poll = (count: Int, payload: CapturedContent?, writer: String?, remote: Bool)
+
+        func read(_ expired: () -> Bool) -> Poll? {
+            let board = NSPasteboard.general
+            let count = board.changeCount
+            if expired() { return nil }
+            guard initial || count != start, let payload = Self.readPasteboard(includeImagesFiles: includeMedia) else {
+                return (count, nil, nil, false)
+            }
+            return (count, payload, board.string(forType: .source), board.types?.contains(.remoteClipboard) == true)
+        }
+
+        GeneralPasteboardAccess.shared.async(timeout: Self.pasteboardTimeout, read, then: { [weak self] poll in
             guard let self else { return }
-            guard let result else {
-                // A deadline invalidates immediately, not at the next poll.
-                // The actual in-flight slot is held until didFinish below.
-                self.captureState.expire(generation)
+            guard let poll else {
+                self.captureState.expire(ticket)
                 return
             }
-            guard self.isRunning, self.captureState.accepts(generation) else { return }
-            let content: CapturedContent? = result.content.flatMap { content in
-                if case .image(_, true) = content,
-                   UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText) {
-                    return nil
-                }
-                // History writes plain text. After a restart or a temporary paste,
-                // the same cells can come back without their spreadsheet formats.
-                if case let .text(_, original?) = content,
-                   self.entries.contains(where: { $0.kind == .text && $0.text == original }) {
-                    return .text(original)
-                }
-                return content
+            guard self.isRunning, self.captureState.accepts(ticket) else { return }
+
+            // Decide privacy on delivery. A spreadsheet may return as the
+            // unformatted original after a paste.
+            func filtersSecrets() -> Bool {
+                UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText)
             }
-            if baseline {
-                self.lastChangeCount = max(self.lastChangeCount, result.changeCount)
+            func normalize(_ payload: CapturedContent) -> CapturedContent? {
+                switch payload {
+                case .image(_, true) where filtersSecrets(): return nil
+                case .text(_, let raw?) where self.entries.contains(where: { $0.kind == .text && $0.text == raw }):
+                    return .text(raw)
+                default: return payload
+                }
+            }
+            let payload = poll.payload.flatMap(normalize)
+            if initial {
+                self.lastChangeCount = max(self.lastChangeCount, poll.count)
                 self.captureState.didBaseline()
-                // A match means the current clipboard content is a real,
-                // previously captured entry; no match (nothing recorded it,
-                // or it was copied while history was off) leaves the preview
-                // blank rather than guessing.
-                self.latestPasteboardEntry = content.flatMap(self.matchingEntry)
+                self.latestPasteboardEntry = payload.flatMap(self.matchingEntry)
                 return
             }
-            // Preserve exclusion over the whole time since the previous
-            // accepted check, including any read that expired in between.
-            let source = ClipboardIgnoredApps.shared.sourceSinceLastCheck(
-                declared: result.declaredSource, remote: result.remote,
-                historyPanelIsKey: historyPanelIsKey, historyPanelClosing: historyPanelClosing)
-            guard let accepted = ClipboardHistoryChangeCount.accepted(
-                read: result.changeCount, since: sinceChangeCount, last: self.lastChangeCount
-            ) else { return }
-            self.lastChangeCount = accepted
-            // A restarted pasteboard server cannot finish an old restore.
-            let advanced = result.changeCount > sinceChangeCount
-            let previous = advanced ? self.latestPasteboardEntry : nil
-            let pending = advanced ? self.pendingRestore : nil
+
+            // Every completed non-baseline poll rotates the app window,
+            // including a poll with an unchanged count.
+            let origin = ClipboardIgnoredApps.shared.sourceSinceLastCheck(
+                declared: poll.writer, remote: poll.remote, historyPanelIsKey: panelOwnedKeys,
+                historyPanelClosing: historyPanelClosing)
+            guard let count = ClipboardHistoryChangeCount.accepted(read: poll.count, since: start,
+                                                                    last: self.lastChangeCount) else { return }
+            self.lastChangeCount = count
+            let previous = poll.count > start ? self.latestPasteboardEntry : nil
+            let restore = poll.count > start ? self.pendingRestore : nil
             self.pendingRestore = nil
-            // The pasteboard changed to something this check is about to
-            // decide not to record (an ignored app, a concealed/secret copy,
-            // or an image with the images toggle off): the menu bar preview
-            // must not keep advertising the previous entry as still current.
-            // A recording path below sets this back.
             self.latestPasteboardEntry = nil
-            if case .transient? = content {
-                // A temporary write can span several polls or replacements.
-                // Keep the first deadline instead of extending it indefinitely.
-                self.pendingRestore = previous.map { (previous: $0, at: Date()) } ?? pending
+            guard let payload else { return }
+            if case .transient = payload {
+                self.pendingRestore = previous.map { (previous: $0, at: Date()) } ?? restore
                 return
             }
-            guard !source.excluded, let content else { return }
-            // A copy out of the history's own panel, such as text selected in
-            // the preview, is of an entry already there, and its app stays.
-            let keepsSource = source.fromHistoryPanel
-            if let pending, let restored = self.matchingEntry(for: content),
-               restored.id == pending.previous.id,
-               ClipboardHistoryPasteRestore.isWithinWindow(capturedAt: pending.at, now: Date()) {
-                // A restored entry still faces today's capture preferences.
-                if case .text(let raw, _) = content {
-                    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty, raw.count <= ClipboardHistoryEditing.maxCharacters,
-                          !(UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText)
-                            && self.looksSensitive(text)) else { return }
+            guard !origin.excluded else { return }
+
+            func restoredID() -> UUID? {
+                guard let restore, self.matchingEntry(for: payload)?.id == restore.previous.id,
+                      ClipboardHistoryPasteRestore.isWithinWindow(capturedAt: restore.at, now: Date()) else { return nil }
+                return restore.previous.id
+            }
+            if let id = restoredID() {
+                if case .text(let raw, _) = payload {
+                    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !value.isEmpty, raw.count <= ClipboardHistoryEditing.maxCharacters,
+                          !filtersSecrets() || !self.looksSensitive(value) else { return }
                 }
-                self.touch([restored.id])
-                self.latestPasteboardEntry = self.entries.first { $0.id == restored.id }
+                self.touch([id])
+                self.latestPasteboardEntry = self.entries.first { $0.id == id }
                 return
             }
-            switch content {
-            case .transient: break
-            case .files(let paths): self.promoteFiles(paths, source: source.bundleID, keepsSource: keepsSource)
-            case .image(let image, _): self.promoteImage(image, source: source.bundleID, keepsSource: keepsSource)
-            case .text(let text, _): self.promote(text, source: source.bundleID, keepsSource: keepsSource)
+            let preserve = origin.fromHistoryPanel
+            switch payload {
+            case .transient: return
+            case .text(let value, _): self.promote(value, source: origin.bundleID, keepsSource: preserve)
+            case .files(let values): self.promoteFiles(values, source: origin.bundleID, keepsSource: preserve)
+            case .image(let value, _): self.promoteImage(value, source: origin.bundleID, keepsSource: preserve)
             }
-        }, didFinish: { [weak self] _ in
-            self?.captureState.finish()
-        })
+        }, didFinish: { [weak self] _ in self?.captureState.finish() })
     }
 
     /// The saved entry, if any, whose content is exactly what was just read
@@ -959,48 +917,37 @@ final class ClipboardHistoryService: ObservableObject {
     /// Runs on the shared pasteboard lane: everything in here may block behind
     /// the pasteboard server, which is exactly why it stays off the main thread.
     private static func readPasteboard(includeImagesFiles: Bool) -> CapturedContent? {
-        let pasteboard = NSPasteboard.general
-        // An app can mark what it puts on the pasteboard as a secret, which is
-        // what the apps that keep passwords do when they hand one over. Said
-        // that plainly by the app itself, it is taken at its word and the
-        // content is never even read, whatever the other options say.
-        // Content its app is about to take back, which is how a dictation
-        // app types, is no copy either, and is left unread the same way.
-        let types = pasteboard.types ?? []
-        let names = types.map(\.rawValue)
-        if ClipboardHistorySensitiveText.isConcealed(names) { return nil }
+        let board = NSPasteboard.general
+        let formats = board.types ?? []
+        let names = formats.map(\.rawValue)
+        guard !ClipboardHistorySensitiveText.isConcealed(names) else { return nil }
         if ClipboardHistorySensitiveText.isTransient(names) { return .transient }
-        // Files first: a Finder copy also carries name strings, and a browser
-        // image copy also carries URL text, so richer content wins over its
-        // own textual fallbacks.
-        if includeImagesFiles, let paths = copiedFilePaths(from: pasteboard) {
-            if ClipboardHistoryCapturePolicy.isCopiedScreenshot(
-                paths, in: ScreenshotSupport.copiedFilesDirectory()) {
-                guard let image = copiedPNGImage(from: pasteboard) else { return nil }
-                return .image(image)
-            }
-            return .files(paths)
+
+        if includeImagesFiles, let files = copiedFilePaths(from: board) {
+            let screenshot = ClipboardHistoryCapturePolicy.isCopiedScreenshot(
+                files, in: ScreenshotSupport.copiedFilesDirectory())
+            if screenshot { return copiedPNGImage(from: board).map { .image($0) } }
+            return .files(files)
         }
-        let cells = ClipboardHistoryPasteboardText.cellText(from: pasteboard, types: types)
-        if let cells, cells.count <= ClipboardHistoryEditing.maxCharacters {
-            return .text(cells)
-        }
-        if includeImagesFiles, let image = copiedPNGImage(from: pasteboard) {
-            // Oversized cells may still have a usable preview. Apply the user's
-            // current sensitive-text preference when the read is delivered.
+
+        func bitmap(cells: String?) -> CapturedContent? {
+            guard includeImagesFiles, let png = copiedPNGImage(from: board) else { return nil }
             let sensitive = cells.map {
                 ClipboardHistorySensitiveText.looksSensitive($0.trimmingCharacters(in: .whitespacesAndNewlines))
             } ?? false
-            return .image(image, containsSensitiveText: sensitive)
+            return .image(png, containsSensitiveText: sensitive)
         }
-        guard cells == nil else { return nil }
-        let plainText = pasteboard.string(forType: .string)
-        guard let text = ClipboardHistoryPasteboardText.preferredText(
-            webURLString: webURLString(from: pasteboard),
-            plainText: plainText
-        ) else { return nil }
-        let hasURL = types.contains(.URL) || types.contains(NSPasteboard.PasteboardType("NSURLPboardType"))
-        return .text(text, original: !hasURL && plainText != text ? plainText : nil)
+        if let cells = ClipboardHistoryPasteboardText.cellText(from: board, types: formats) {
+            return cells.count <= ClipboardHistoryEditing.maxCharacters ? .text(cells) : bitmap(cells: cells)
+        }
+        if let image = bitmap(cells: nil) { return image }
+        let raw = board.string(forType: .string)
+        let link = webURLString(from: board)
+        guard let preferred = ClipboardHistoryPasteboardText.preferredText(webURLString: link, plainText: raw) else {
+            return nil
+        }
+        let hasLink = formats.contains(.URL) || names.contains("NSURLPboardType")
+        return .text(preferred, original: hasLink || raw == preferred ? nil : raw)
     }
 
     private static let maxCopiedFiles = 100
@@ -1038,52 +985,29 @@ final class ClipboardHistoryService: ObservableObject {
 
     private func promoteImage(_ image: (data: Data, width: Int, height: Int), source: String?,
                               keepsSource: Bool) {
-        let hash = Self.sha256Hex(image.data)
-        if let existing = entries.first(where: { $0.kind == .image && $0.imageHash == hash }) {
-            entries.removeAll { $0.id == existing.id }
-            insertPromoted(ClipboardHistoryEntry(id: existing.id,
-                                                 text: "",
-                                                 copiedAt: Date(),
-                                                 pinnedAt: existing.pinnedAt,
-                                                 kind: .image,
-                                                 imageFile: existing.imageFile,
-                                                 imageHash: hash,
-                                                 imageWidth: existing.imageWidth,
-                                                 imageHeight: existing.imageHeight,
-                                                 note: existing.note),
-                           source: keepsSource ? existing.sourceBundleID : source)
+        let digest = Self.sha256Hex(image.data)
+        let prior = entries.first { $0.kind == .image && $0.imageHash == digest }
+        let row: ClipboardHistoryEntry
+        if let prior {
+            entries.removeAll { $0.id == prior.id }
+            row = ClipboardHistoryEntry(id: prior.id, text: "", pinnedAt: prior.pinnedAt, kind: .image,
+                                        imageFile: prior.imageFile, imageHash: digest, imageWidth: prior.imageWidth,
+                                        imageHeight: prior.imageHeight, note: prior.note)
         } else {
-            guard let name = ClipboardImageStore.store(image.data) else { return }
-            insertPromoted(ClipboardHistoryEntry(text: "",
-                                                 kind: .image,
-                                                 imageFile: name,
-                                                 imageHash: hash,
-                                                 imageWidth: image.width,
-                                                 imageHeight: image.height), source: source)
+            guard let file = ClipboardImageStore.store(image.data) else { return }
+            row = ClipboardHistoryEntry(text: "", kind: .image, imageFile: file, imageHash: digest,
+                                        imageWidth: image.width, imageHeight: image.height)
         }
-        normalizeEntryOrder()
-        trimToLimit()
-        save()
+        insertPromoted(row, source: keepsSource && prior != nil ? prior?.sourceBundleID : source)
     }
 
     private func promoteFiles(_ paths: [String], source: String?, keepsSource: Bool) {
-        let existing = entries.first(where: { $0.kind == .files && $0.filePaths == paths })
-        entries.removeAll { $0.kind == .files && $0.filePaths == paths }
-        if let existing {
-            insertPromoted(ClipboardHistoryEntry(id: existing.id,
-                                                 text: "",
-                                                 copiedAt: Date(),
-                                                 pinnedAt: existing.pinnedAt,
-                                                 kind: .files,
-                                                 filePaths: paths,
-                                                 note: existing.note),
-                           source: keepsSource ? existing.sourceBundleID : source)
-        } else {
-            insertPromoted(ClipboardHistoryEntry(text: "", kind: .files, filePaths: paths), source: source)
-        }
-        normalizeEntryOrder()
-        trimToLimit()
-        save()
+        let matches: (ClipboardHistoryEntry) -> Bool = { $0.kind == .files && $0.filePaths == paths }
+        let prior = entries.first(where: matches)
+        entries.removeAll(where: matches)
+        let row = ClipboardHistoryEntry(id: prior?.id ?? UUID(), text: "", pinnedAt: prior?.pinnedAt,
+                                        kind: .files, filePaths: paths, note: prior?.note)
+        insertPromoted(row, source: keepsSource && prior != nil ? prior?.sourceBundleID : source)
     }
 
     private static func sha256Hex(_ data: Data) -> String {
@@ -1120,21 +1044,11 @@ final class ClipboardHistoryService: ObservableObject {
             return
         }
 
-        let existing = entries.first(where: { $0.kind == .text && $0.text == text })
-        entries.removeAll { $0.kind == .text && $0.text == text }
-        if let existing {
-            insertPromoted(ClipboardHistoryEntry(id: existing.id,
-                                                 text: text,
-                                                 copiedAt: Date(),
-                                                 pinnedAt: existing.pinnedAt,
-                                                 note: existing.note),
-                           source: keepsSource ? existing.sourceBundleID : source)
-        } else {
-            insertPromoted(ClipboardHistoryEntry(text: text), source: source)
-        }
-        normalizeEntryOrder()
-        trimToLimit()
-        save()
+        let matches: (ClipboardHistoryEntry) -> Bool = { $0.kind == .text && $0.text == text }
+        let prior = entries.first(where: matches)
+        entries.removeAll(where: matches)
+        let row = ClipboardHistoryEntry(id: prior?.id ?? UUID(), text: text, pinnedAt: prior?.pinnedAt, note: prior?.note)
+        insertPromoted(row, source: keepsSource && prior != nil ? prior?.sourceBundleID : source)
     }
 
     func trimToLimit() {
@@ -1166,13 +1080,13 @@ final class ClipboardHistoryService: ObservableObject {
     private func insertPromoted(_ entry: ClipboardHistoryEntry, source: String?) {
         var entry = entry
         entry.sourceBundleID = source
-        if entry.isPinned {
-            entries.insert(entry, at: 0)
-        } else {
-            entries.insert(entry, at: firstRecentIndex)
-        }
+        let insertion = entry.isPinned ? entries.startIndex : firstRecentIndex
+        entries.insert(entry, at: insertion)
         latestPasteboardEntry = entry
         capturedEntry.send(entry)
+        normalizeEntryOrder()
+        trimToLimit()
+        save()
     }
 
     private func normalizeEntryOrder() {
@@ -1223,45 +1137,24 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     private func load() {
-        let fileData = Self.storeURL.flatMap { Self.storedHistoryData(at: $0) }
-        var data = fileData
-        if data == nil,
-           let legacy = UserDefaults.standard.data(forKey: DefaultsKey.clipboardHistoryEntries) {
-            data = legacy
-            migrateLegacyBlob = Self.storeURL != nil
-        }
-        guard let data,
-              ClipboardHistoryEditing.canLoadEncodedHistory(byteCount: data.count),
-              let decoded = try? JSONDecoder().decode([ClipboardHistoryEntry].self, from: data)
-        else { return }
-        if fileData != nil,
-           UserDefaults.standard.object(forKey: DefaultsKey.clipboardHistoryEntries) != nil {
-            // The file decoded and is the durable source. A legacy blob still
-            // around (a kill inside the migration window, or a downgrade
-            // round trip) would sit in the preferences plist forever.
-            UserDefaults.standard.removeObject(forKey: DefaultsKey.clipboardHistoryEntries)
-        }
-        entries = ClipboardHistoryEntry.restoringUniqueIDs(decoded)
+        let defaults = UserDefaults.standard
+        let key = DefaultsKey.clipboardHistoryEntries
+        let disk = Self.storeURL.flatMap(Self.storedHistoryData(at:))
+        guard let bytes = disk ?? defaults.data(forKey: key) else { return }
+        if disk == nil { migrateLegacyBlob = Self.storeURL != nil }
+        guard ClipboardHistoryEditing.canLoadEncodedHistory(byteCount: bytes.count),
+              let history = try? JSONDecoder().decode([ClipboardHistoryEntry].self, from: bytes) else { return }
+
+        // Only a decoded file supersedes a legacy blob. The first poll
+        // independently establishes which saved entry the board still holds.
+        if disk != nil && defaults.object(forKey: key) != nil { defaults.removeObject(forKey: key) }
+        entries = ClipboardHistoryEntry.restoringUniqueIDs(history)
         normalizeEntryOrder()
         trimToLimit()
-        // latestPasteboardEntry is deliberately left nil here rather than
-        // seeded from recentEntries.first: entries just came off disk and
-        // nothing has checked them against the pasteboard's actual content
-        // yet, so a blind seed could easily be wrong (nothing was copied
-        // since the last launch, or the top saved entry isn't the one that
-        // was on the clipboard when this quit). start() triggers the first
-        // captureIfChanged() right after, whose baseline branch matches the
-        // pasteboard's real content against entries and sets this correctly
-        // — or leaves it nil when nothing matches.
-        // Sweep image files that lost their entry (crash between write and save).
-        ClipboardImageStore.cleanup(keeping: Set(entries.compactMap(\.imageFile)),
-                                    filePaths: Set(entries.flatMap(\.filePaths)))
-        // A history read from the legacy blob migrates right away instead of
-        // waiting for the next copy: launching once is enough to leave
-        // UserDefaults behind.
-        if migrateLegacyBlob {
-            save()
-        }
+        let images = Set(entries.compactMap(\.imageFile))
+        let files = Set(entries.flatMap(\.filePaths))
+        ClipboardImageStore.cleanup(keeping: images, filePaths: files)
+        if migrateLegacyBlob { save() }
     }
 
     /// Coalesces the saves of one mutation cycle into a single persist.
@@ -1278,41 +1171,33 @@ final class ClipboardHistoryService: ObservableObject {
 
     private func persist() {
         let snapshot = entries
-        let generation = persistenceGeneration
-        let retireLegacyBlob = migrateLegacyBlob
+        let revision = persistenceGeneration
+        let migrating = migrateLegacyBlob
         Self.persistQueue.async { [weak self] in
-            guard let encoded = ClipboardHistoryEditing.encodedHistory(snapshot) else { return }
-            let data = encoded.data
-            // The PNG sweep waits for the JSON to land and runs back on the
-            // main thread against the list as it is then. Sweeping first
-            // could strand an entry whose PNG died if the process fell in
-            // between; the reverse at worst leaves an orphaned PNG that the
-            // launch sweep heals. The main thread also keeps it from racing
-            // a just-stored PNG whose entry has not landed in the list yet.
-            func finishPersist() {
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if self.persistenceGeneration == generation,
-                       encoded.entries != snapshot {
-                        self.entries = encoded.entries
-                    }
-                    ClipboardImageStore.cleanup(keeping: Set(self.entries.compactMap(\.imageFile)),
-                                                filePaths: Set(self.entries.flatMap(\.filePaths)))
+            guard let saved = ClipboardHistoryEditing.encodedHistory(snapshot) else { return }
+            let destination = Self.storeURL
+            let key = DefaultsKey.clipboardHistoryEntries
+            if let destination {
+                PrivateFileStore.createDirectory(at: destination.deletingLastPathComponent())
+                guard PrivateFileStore.write(saved.data, to: destination) else { return }
+            } else {
+                UserDefaults.standard.set(saved.data, forKey: key)
+            }
+
+            // Only the matching revision may adopt a truncated snapshot.
+            // Always sweep against live references after a successful save.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.persistenceGeneration == revision && saved.entries != snapshot {
+                    self.entries = saved.entries
                 }
+                let live = self.entries
+                ClipboardImageStore.cleanup(keeping: Set(live.compactMap(\.imageFile)),
+                                            filePaths: Set(live.flatMap(\.filePaths)))
             }
-            guard let url = Self.storeURL else {
-                UserDefaults.standard.set(data, forKey: DefaultsKey.clipboardHistoryEntries)
-                finishPersist()
-                return
-            }
-            PrivateFileStore.createDirectory(at: url.deletingLastPathComponent())
-            // Only a write that really landed retires the legacy blob, so a
-            // failed save leaves the history readable from somewhere.
-            guard PrivateFileStore.write(data, to: url) else { return }
-            finishPersist()
-            if retireLegacyBlob {
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.clipboardHistoryEntries)
-                DispatchQueue.main.async { self?.migrateLegacyBlob = false }
+            if migrating && destination != nil {
+                UserDefaults.standard.removeObject(forKey: key)
+                DispatchQueue.main.async { [weak self] in self?.migrateLegacyBlob = false }
             }
         }
     }
@@ -1891,77 +1776,64 @@ final class ClipboardHistoryService: ObservableObject {
                                                       isEditable: textView.isEditable) {
                 return event
             }
-            let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
-            if event.keyCode == UInt16(kVK_Escape) {
-                switch ClipboardHistoryEscape.action(batchCount: self.quickBatchCount) {
-                case .clearBatchSelection: self.clearQuickBatchSelection()
-                case .hideWindow: self.hideHistoryWindow()
-                }
-                return nil
-            }
-            // Finder-style Quick Look without stealing ordinary spaces typed
-            // into search: the list claims Space only after arrow navigation.
-            if event.keyCode == UInt16(kVK_Space),
-               ClipboardHistoryPreview.handlesSpace(selectionIsVisible: self.quickSelectionIsVisible,
-                                                     hasModifiers: !modifiers.isEmpty) {
-                self.toggleQuickPreview()
-                return nil
-            }
-            if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
-                // The shelf chooses one card at a time.
-                if modifiers == [.command], self.quickLayout == .list {
-                    self.toggleSelectedQuickEntryBatchSelection()
-                    return nil
-                }
-                if modifiers == [.shift] {
-                    self.copySelectedQuickEntryOnly()
-                    return nil
-                }
-                if modifiers.isEmpty {
-                    self.copySelectedQuickEntry()
-                    return nil
-                }
-                return event
-            }
-            // Matched by typed character, not physical key code, so AZERTY,
-            // Dvorak and friends keep their real ⌘C/⌘A (and nothing else is
-            // mistaken for them). The list only claims them over the search
-            // field per the support predicates.
-            let key = event.charactersIgnoringModifiers?.lowercased()
-            if modifiers == [.command], key == "c",
-               ClipboardHistoryBatch.listOwnsCopyShortcut(batchCount: self.quickBatchCount) {
-                self.copySelectedQuickEntryOnly()
-                return nil
-            }
-            if modifiers == [.command], key == "a", self.quickLayout == .list,
-               ClipboardHistoryBatch.listOwnsSelectAllShortcut(
-                   batchCount: self.quickBatchCount,
-                   queryIsEmpty: self.quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                self.selectAllQuickEntries()
-                return nil
-            }
-            if modifiers == [.option], event.keyCode == UInt16(kVK_ANSI_P) {
-                self.togglePinSelectedQuickEntry()
-                return nil
-            }
-            if (modifiers == [.option]
-                || (modifiers == [.command] && ClipboardHistoryBatch.listOwnsDeleteShortcut(batchCount: self.quickBatchCount))),
-               event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete) {
-                self.removeSelectedQuickEntries()
-                return nil
-            }
-            if let step = ClipboardHistoryNavigation.step(keyCode: event.keyCode, modifiers: modifiers,
-                                                          key: key, layout: self.quickLayout) {
-                self.moveQuickSelection(step)
-                return nil
-            }
-            if modifiers == [.command],
-               let index = Self.digitIndex(for: event.keyCode) {
-                self.copyQuickEntry(at: index)
-                return nil
-            }
-            return event
+            guard let action = self.quickAction(for: event) else { return event }
+            action()
+            return nil
         }
+    }
+
+    /// A nil action leaves the keystroke with the current editor. Check
+    /// layout-independent actions before consulting the keyboard layout.
+    private func quickAction(for event: NSEvent) -> (() -> Void)? {
+        let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        let code = Int(event.keyCode)
+        switch code {
+        case kVK_Escape:
+            switch ClipboardHistoryEscape.action(batchCount: quickBatchCount) {
+            case .clearBatchSelection: return clearQuickBatchSelection
+            case .hideWindow: return { self.hideHistoryWindow() }
+            }
+        case kVK_Space:
+            if ClipboardHistoryPreview.handlesSpace(selectionIsVisible: quickSelectionIsVisible,
+                                                    hasModifiers: !flags.isEmpty) {
+                return toggleQuickPreview
+            }
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if flags.isEmpty { return copySelectedQuickEntry }
+            if flags == [.shift] { return copySelectedQuickEntryOnly }
+            if flags == [.command] && quickLayout == .list { return toggleSelectedQuickEntryBatchSelection }
+            return nil
+        default: break
+        }
+
+        let letter = event.charactersIgnoringModifiers?.lowercased()
+        let deletion = code == kVK_Delete || code == kVK_ForwardDelete
+        if flags == [.command] {
+            // C and A follow the user's layout, including non-QWERTY keyboards.
+            if letter == "c", ClipboardHistoryBatch.listOwnsCopyShortcut(batchCount: quickBatchCount) {
+                return copySelectedQuickEntryOnly
+            }
+            if letter == "a", quickLayout == .list,
+               ClipboardHistoryBatch.listOwnsSelectAllShortcut(
+                    batchCount: quickBatchCount,
+                    queryIsEmpty: quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                return selectAllQuickEntries
+            }
+            if deletion && ClipboardHistoryBatch.listOwnsDeleteShortcut(batchCount: quickBatchCount) {
+                return removeSelectedQuickEntries
+            }
+        } else if flags == [.option] {
+            if code == kVK_ANSI_P { return togglePinSelectedQuickEntry }
+            if deletion { return removeSelectedQuickEntries }
+        }
+        if let step = ClipboardHistoryNavigation.step(keyCode: event.keyCode, modifiers: flags,
+                                                      key: letter, layout: quickLayout) {
+            return { self.moveQuickSelection(step) }
+        }
+        if flags == [.command], let index = Self.digitIndex(for: event.keyCode) {
+            return { self.copyQuickEntry(at: index) }
+        }
+        return nil
     }
 
     private func installDismissMonitors(for panel: NSPanel) {

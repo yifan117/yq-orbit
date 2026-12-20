@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import Foundation
 
@@ -120,17 +121,15 @@ enum CommandBarLinks {
                        clipboard: String = "",
                        selection: String = "",
                        date: String = "") -> String {
-        var result = destination
-        let values: [CommandBarLinkPlaceholder: String] = [
-            .query: query, .clipboard: clipboard, .selection: selection, .date: date,
+        let substitutions: [(CommandBarLinkPlaceholder, String)] = [
+            (.query, query), (.clipboard, clipboard), (.selection, selection), (.date, date)
         ]
-        for placeholder in CommandBarLinkPlaceholder.allCases {
-            guard result.contains(placeholder.token) else { continue }
-            let raw = values[placeholder] ?? ""
-            let value = kind == .link ? escaped(raw) : raw
-            result = result.replacingOccurrences(of: placeholder.token, with: value)
+        // A path substitution may introduce a later placeholder.
+        return substitutions.reduce(destination) { text, field in
+            let token = field.0.token
+            guard text.contains(token) else { return text }
+            return text.replacingOccurrences(of: token, with: kind == .link ? escaped(field.1) : field.1)
         }
-        return result
     }
 
     /// Where a saved place sits on the disk, for the rows that can be shown
@@ -161,19 +160,25 @@ enum CommandBarLinks {
     /// The name is matched whole and case-insensitively, so "gh yqutilities"
     /// finds the link called "gh" and "ghost" does not.
     static func trailingArgument(query: String, name: String) -> String? {
-        let normalizedName = CommandBarSearch.normalized(name)
-        guard !normalizedName.isEmpty else { return nil }
-        let normalizedQuery = CommandBarSearch.normalized(query)
-        guard normalizedQuery.hasPrefix(normalizedName + " ") else { return nil }
-        // The remainder comes from the ORIGINAL text: what someone searches for
-        // keeps its capitals and its accents. Splitting on any whitespace — not
-        // just the ASCII space — keeps a full-width space (U+3000), which some
-        // input methods produce, in step with the width-insensitive prefix check
-        // above.
-        let words = query.split(whereSeparator: \.isWhitespace)
-        let nameWords = normalizedName.split(separator: " ").count
-        guard words.count > nameWords else { return nil }
-        return words.dropFirst(nameWords).joined(separator: " ")
+        Invocation(query).argument(named: CommandBarSearch.normalized(name), allowEmpty: false)
+    }
+
+    private struct Invocation {
+        let folded: String
+        let words: [Substring]
+
+        init(_ query: String) {
+            folded = CommandBarSearch.normalized(query)
+            words = query.split(whereSeparator: \.isWhitespace)
+        }
+
+        func argument(named name: String, allowEmpty: Bool) -> String? {
+            guard !name.isEmpty else { return nil }
+            if allowEmpty && folded == name { return "" }
+            guard folded.hasPrefix(name + " ") else { return nil }
+            let remainder = words.dropFirst(name.split(separator: " ").count)
+            return remainder.isEmpty ? nil : remainder.joined(separator: " ")
+        }
     }
 
     /// What a link's row is scored against. Its own name works until the
@@ -196,12 +201,8 @@ enum CommandBarLinks {
     /// prefix of its name, or it would fire while the name is still being
     /// typed towards a longer one.
     static func scriptArgument(for link: CommandBarLink, query: String) -> String? {
-        if let trailing = trailingArgument(query: query, name: link.name) { return trailing }
-        guard link.runsWithoutArgument else { return nil }
-        let normalizedName = CommandBarSearch.normalized(link.name)
-        guard !normalizedName.isEmpty,
-              CommandBarSearch.normalized(query) == normalizedName else { return nil }
-        return ""
+        Invocation(query).argument(named: CommandBarSearch.normalized(link.name),
+                                   allowEmpty: link.runsWithoutArgument)
     }
 
     /// The script a global shortcut should run with nothing on screen, if the
@@ -228,7 +229,7 @@ enum CommandBarLinks {
     /// beside the answer.
     static func matchingScriptLinks(in links: [CommandBarLink],
                                     query: String) -> [CommandBarLink] {
-        links.filter { $0.kind == .script && scriptArgument(for: $0, query: query) != nil }
+        scriptMatches(in: links, query: query).links
     }
 
     /// The most specific script-kind link the query names, with what it would
@@ -236,14 +237,27 @@ enum CommandBarLinks {
     /// is only its prefix.
     static func matchingScriptLink(in links: [CommandBarLink],
                                    query: String) -> (link: CommandBarLink, argument: String)? {
-        var best: (link: CommandBarLink, argument: String, nameLength: Int)?
-        for link in matchingScriptLinks(in: links, query: query) {
-            guard let argument = scriptArgument(for: link, query: query) else { continue }
-            let nameLength = CommandBarSearch.normalized(link.name).count
-            if let best, nameLength <= best.nameLength { continue }
-            best = (link, argument, nameLength)
+        scriptMatches(in: links, query: query).winner
+    }
+
+    /// One pass supplies both the answer and all rows shadowed by it. Equal names
+    /// keep their saved order. Only the original query contributes argument text.
+    static func scriptMatches(in links: [CommandBarLink], query: String)
+        -> (links: [CommandBarLink], winner: (link: CommandBarLink, argument: String)?) {
+        let request = Invocation(query)
+        var matched: [CommandBarLink] = []
+        var choice: (CommandBarLink, String)?
+        var longest = 0
+        for script in links where script.kind == .script {
+            let key = CommandBarSearch.normalized(script.name)
+            guard let value = request.argument(named: key, allowEmpty: script.runsWithoutArgument) else { continue }
+            matched.append(script)
+            if key.count > longest {
+                longest = key.count
+                choice = (script, value)
+            }
         }
-        return best.map { ($0.link, $0.argument) }
+        return (matched, choice)
     }
 
     /// Whether the text in the field will grow an answer row for this run of
@@ -284,29 +298,19 @@ enum CommandBarLinks {
     /// search. The system detector keeps ordinary filenames, numbers and email
     /// addresses out; parsing the result again rejects incomplete URLs.
     static func typedURL(_ text: String) -> URL? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let linkDetector else { return nil }
-        let wholeValue = NSRange(location: 0, length: trimmed.utf16.count)
-        guard let match = linkDetector.firstMatch(in: trimmed, options: [], range: wholeValue),
-              match.range == wholeValue,
-              let detectedScheme = match.url?.scheme?.lowercased(),
-              detectedScheme == "http" || detectedScheme == "https"
-        else { return nil }
-
-        let url: URL?
-        if let explicit = URL(string: trimmed),
-           let scheme = explicit.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            url = explicit
-        } else {
-            url = URL(string: "https://" + trimmed)
+        func web(_ url: URL?) -> URL? {
+            switch url?.scheme?.lowercased() {
+            case "http", "https": return url
+            default: return nil
+            }
         }
-        guard let url,
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host?.isEmpty == false
-        else { return nil }
-        return url
+        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return nil }
+        let range = NSRange(input.startIndex..., in: input)
+        guard let hit = linkDetector?.firstMatch(in: input, options: [], range: range),
+              hit.range == range, web(hit.url) != nil else { return nil }
+        let candidate = web(URL(string: input)) ?? web(URL(string: "https://" + input))
+        return candidate?.host?.isEmpty == false ? candidate : nil
     }
 
     private static let linkDetector = try? NSDataDetector(

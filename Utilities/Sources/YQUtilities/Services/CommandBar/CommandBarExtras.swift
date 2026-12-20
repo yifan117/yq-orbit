@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 // Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
@@ -11,28 +12,19 @@ import CoreWLAN
 /// leaving the keyboard, or every character would land as a shortcut.
 enum CommandBarTyping {
     static func post(text: String, attempt: Int) {
-        let held = CGEventSource.flagsState(.combinedSessionState)
-            .intersection([.maskCommand, .maskAlternate, .maskShift, .maskControl])
-        if attempt >= 100 {
-            NSSound.beep()
-            return
-        }
-        guard held.isEmpty else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+        guard attempt < 100 else { NSSound.beep(); return }
+        let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift, .maskControl]
+        let down = !CGEventSource.flagsState(.combinedSessionState).intersection(modifiers).isEmpty
+        let pause: TimeInterval = down ? 0.015 : 0.06
+        DispatchQueue.main.asyncAfter(deadline: .now() + pause) {
+            if down {
                 post(text: text, attempt: attempt + 1)
-            }
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            guard !IsSecureEventInputEnabled() else {
+            } else if IsSecureEventInputEnabled() {
                 NSSound.beep()
-                return
+            } else {
+                TextSnippetService.postExpansion(deleteCount: 0, typedTrigger: "", text: text,
+                                                 trailingKeyCode: nil, trailingFlags: [])
             }
-            TextSnippetService.postExpansion(deleteCount: 0,
-                                             typedTrigger: "",
-                                             text: text,
-                                             trailingKeyCode: nil,
-                                             trailingFlags: [])
         }
     }
 }
@@ -107,16 +99,12 @@ extension CommandBarExtras {
             (.picturesDirectory, "Pictures"),
             (.musicDirectory, "Music"),
         ]
-        var folders: [(name: String, url: URL)] = []
-        for (directory, fallbackName) in directories {
-            guard let url = manager.urls(for: directory, in: .userDomainMask).first else { continue }
-            let name = manager.displayName(atPath: url.path)
-            folders.append((name.isEmpty ? fallbackName : name, url))
+        let userFolders = directories.compactMap { directory, fallback -> (String, URL)? in
+            guard let url = manager.urls(for: directory, in: .userDomainMask).first else { return nil }
+            let title = manager.displayName(atPath: url.path)
+            return (title.isEmpty ? fallback : title, url)
         }
-        let home = manager.homeDirectoryForCurrentUser
-        folders.append((manager.displayName(atPath: home.path), home))
-        folders.append((manager.displayName(atPath: "/Applications"),
-                        URL(fileURLWithPath: "/Applications")))
-        return folders
+        let fixed = [manager.homeDirectoryForCurrentUser, URL(fileURLWithPath: "/Applications")]
+        return userFolders + fixed.map { (manager.displayName(atPath: $0.path), $0) }
     }
 }

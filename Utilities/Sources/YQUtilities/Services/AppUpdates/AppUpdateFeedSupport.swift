@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Separate feed discovery, parsing and compatible release selection.
+// Modified by YQ Software Solutions on 2026-12-20: Separate manifest checks from XML feed decoding.
 
 import Foundation
 
@@ -118,22 +119,20 @@ enum AppUpdateFeedSupport {
 
     static func releases(data: Data, format: Format) -> [Release]? {
         guard data.count <= byteLimit else { return nil }
-        switch format {
-        case .appcast:
-            let delegate = AppcastReader()
-            let parser = XMLParser(data: data)
-            parser.shouldProcessNamespaces = true
-            parser.shouldResolveExternalEntities = false
-            parser.delegate = delegate
-            guard parser.parse(), delegate.isFeed, !delegate.releases.isEmpty else { return nil }
-            return delegate.releases
-        case .manifest:
-            guard let text = String(data: data, encoding: .utf8),
-                  let fields = scalars(text), let version = fields["version"],
-                  fields["files"] != nil || fields["path"] != nil else { return nil }
-            return [Release(version: version, displayVersion: version,
-                            minimumOS: fields["minimumSystemVersion"] ?? "", hasDownload: true)]
+        if format == .manifest {
+            guard let source = String(data: data, encoding: .utf8), let fields = scalars(source),
+                  let version = fields["version"], fields.keys.contains(where: { $0 == "files" || $0 == "path" })
+            else { return nil }
+            let minimum = fields["minimumSystemVersion"] ?? ""
+            return [.init(version: version, displayVersion: version, minimumOS: minimum, hasDownload: true)]
         }
+        let reader = AppcastReader()
+        let document = XMLParser(data: data)
+        document.delegate = reader
+        document.shouldResolveExternalEntities = false
+        document.shouldProcessNamespaces = true
+        guard document.parse() && reader.isFeed else { return nil }
+        return reader.releases.isEmpty ? nil : reader.releases
     }
 
     static func update(app: AppUpdatesSupport.InstalledApp, releases: [Release],
@@ -290,6 +289,7 @@ private final class AppcastReader: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
         parser.abortParsing()
     }
+
     func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
         parser.abortParsing()
     }

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
 
+// YQ Software Solutions, 20 December 2026. Isolate installer launch arguments and streams.
 import Darwin
 import Foundation
 
@@ -56,27 +57,20 @@ enum DetachedProcess {
         return child
     }
 
-    /// The same detachment for a command that can only travel as a shell
-    /// string: the elevated installer goes through the system administrator
-    /// prompt, which takes one command, not an argument vector.
-    ///
-    /// macOS ships no setsid(1), so the session is left by the smallest tool
-    /// present on every macOS that can call setsid(2). If it is ever missing,
-    /// the command falls back to the previous nohup form — a child that may
-    /// still be swept away beats an update that cannot start at all.
-    ///
-    /// The branch is taken on whether perl is *there*, never on an exit code:
-    /// perl execs the payload, so the status the shell sees is the payload's
-    /// own, and an `||` fallback would rerun the whole installer — as root —
-    /// every time it exited non-zero. perl therefore carries the setsid(2)
-    /// failure case itself, degrading to nohup's ignored SIGHUP (a signal
-    /// disposition survives exec) instead of handing the decision back.
-    ///
-    /// `quotedArgv` is the program and its arguments, already quoted for sh.
+    /// The installer supplies shell-quoted arguments. Run the launch in a
+    /// subshell so the caller's positional arguments and streams are untouched.
+    /// Choose one launcher up front. A failed install must never be retried.
     static func detachedShellCommand(quotedArgv: String) -> String {
-        let setsid = "/usr/bin/perl -e 'use POSIX (); "
-            + "POSIX::setsid(); $SIG{HUP} = \"IGNORE\"; exec @ARGV; exit 127'"
-        return "set -- \(quotedArgv); { if [ -x /usr/bin/perl ]; then exec \(setsid) \"$@\"; "
-            + "else exec /usr/bin/nohup \"$@\"; fi; } >/dev/null 2>&1 &"
+        let interpreter = "/usr/bin/perl"
+        let launch = "use POSIX (); $SIG{HUP} = \"IGNORE\"; POSIX::setsid(); exec { $ARGV[0] } @ARGV; exit 127"
+        return """
+        (
+          set -- \(quotedArgv)
+          if [ ! -x \(interpreter) ]; then
+            exec /usr/bin/nohup "$@"
+          fi
+          exec \(interpreter) -e '\(launch)' -- "$@"
+        ) </dev/null >/dev/null 2>&1 &
+        """
     }
 }

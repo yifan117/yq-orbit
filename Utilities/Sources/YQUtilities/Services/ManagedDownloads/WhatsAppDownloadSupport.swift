@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20: Share download metadata and file identity checks across both services.
 
 import Foundation
 import UniformTypeIdentifiers
@@ -25,10 +26,55 @@ enum WhatsAppDuplicateAction: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Pure classification and retention rules for the WhatsApp downloads
-/// manager. Keeping every judgment here makes the destructive boundary easy
-/// to test without touching a real Downloads folder.
+/// Read-only file inspection and shared rules for WhatsApp downloads.
 enum WhatsAppDownloadSupport {
+    // Both review and organisation need the same evidence before acting on a file.
+    struct Download {
+        let url: URL
+        let fingerprint: String
+        let size: Int64
+        let downloadedAt: Date
+        let modifiedAt: Date
+        let category: WhatsAppDownloadCategory
+    }
+
+    static let metadataKeys: Set<URLResourceKey> = [
+        .isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey, .isDirectoryKey,
+        .isPackageKey, .isHiddenKey, .fileSizeKey, .contentTypeKey, .quarantinePropertiesKey,
+        .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey
+    ]
+
+    static func fingerprint(for url: URL) -> String? {
+        guard let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let volume = info[.systemNumber] as? NSNumber,
+              let file = info[.systemFileNumber] as? NSNumber else { return nil }
+        return String(volume.uint64Value) + ":" + String(file.uint64Value)
+    }
+
+    static func download(at url: URL, in root: URL, recursive: Bool = false) -> Download? {
+        let file = url.standardizedFileURL
+        let inside = recursive ? isDescendant(file, of: root) : isDirectChild(file, of: root)
+        guard inside, !isIncompleteFile(extension: file.pathExtension),
+              let info = try? file.resourceValues(forKeys: metadataKeys), info.isRegularFile == true
+        else { return nil }
+        let rejected = [info.isDirectory, info.isPackage, info.isSymbolicLink, info.isAliasFile, info.isHidden]
+        guard !rejected.contains(true), let origin = info.quarantineProperties,
+              isWhatsAppAgent(origin["LSQuarantineAgentName"] as? String) else { return nil }
+        let timestamp = origin["LSQuarantineTimeStamp"] as? Date
+        guard let received = timestamp ?? info.addedToDirectoryDate ?? info.creationDate,
+              let identity = fingerprint(for: file) else { return nil }
+        return Download(url: file, fingerprint: identity, size: Int64(info.fileSize ?? 0),
+                        downloadedAt: received, modifiedAt: info.contentModificationDate ?? received,
+                        category: category(contentTypeIdentifier: info.contentType?.identifier,
+                                           extension: file.pathExtension))
+    }
+
+    static func contents(of root: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: Array(metadataKeys),
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles])
+    }
+
     static let allowedRetentionDays = [1, 2, 7, 14, 30]
     static let allowedOrganizerDelayMinutes = [1, 5, 15, 60]
     static let organizerUndoLifetime: TimeInterval = 7 * 86_400

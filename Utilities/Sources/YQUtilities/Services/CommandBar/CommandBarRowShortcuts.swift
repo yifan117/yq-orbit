@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import Foundation
 
@@ -109,17 +110,12 @@ enum CommandBarRowShortcuts {
     static func setting(_ shortcut: GlobalShortcut?,
                         for key: String,
                         in shortcuts: [String: GlobalShortcut]) -> [String: GlobalShortcut] {
-        var next = shortcuts
-        guard let shortcut else {
-            next.removeValue(forKey: key)
-            return next
-        }
-        for (otherKey, other) in next where other == shortcut && otherKey != key {
-            next.removeValue(forKey: otherKey)
-        }
-        guard next[key] != nil || next.count < limit else { return next }
-        next[key] = shortcut
-        return next
+        guard let shortcut else { return removing(keys: [key], in: shortcuts) }
+        let owners = shortcuts.filter { $0.key == key || $0.value != shortcut }
+        guard hasRoom(for: key, in: owners) else { return owners }
+        var result = owners
+        result[key] = shortcut
+        return result
     }
 
     /// Whether one more row can still be bound. Asked before the keys are
@@ -149,28 +145,10 @@ enum CommandBarRowShortcuts {
 
         mutating func routeDown(keyCode: Int64, captureIsActive: Bool,
                                 isRepeat: Bool) -> DownRoute {
-            if isRepeat {
-                if swallowed.contains(keyCode) { return .swallow }
-                if captureIsActive {
-                    // A hold that predates or survives this capture: the
-                    // recording owns it, the way the tap swallows every
-                    // repeat while a field records.
-                    swallowed.insert(keyCode)
-                    return .swallow
-                }
-                return .record
-            }
-            // A fresh press of a key we still owe or still hold is a press
-            // whose release the monitor never saw: the debt is dead, and
-            // this one routes as new.
-            swallowed.remove(keyCode)
-            if captureIsActive {
-                // The capture handles the press itself; the hold it leaves
-                // behind stays with the recording, the way `end` drains it.
-                swallowed.insert(keyCode)
-                return .record
-            }
-            return .record
+            // A new press replaces any missed release. Only repeats inherit ownership.
+            let owned = captureIsActive || (isRepeat && swallowed.contains(keyCode))
+            if owned { swallowed.insert(keyCode) } else { swallowed.remove(keyCode) }
+            return isRepeat && owned ? .swallow : .record
         }
 
         /// Whether the release belongs to a key the capture handled.
@@ -187,16 +165,9 @@ enum CommandBarRowShortcuts {
 
     /// Candidate stable keys for an application defined by its bundle identifiers and paths.
     static func applicationStableKeys(bundleIDs: Set<String>, paths: Set<String>) -> Set<String> {
-        var keys = Set<String>()
-        for id in bundleIDs where !id.isEmpty {
-            keys.insert("app.bundle.\(id)")
-            keys.insert("uninstall.bundle.\(id)")
-        }
-        for path in paths where !path.isEmpty {
-            keys.insert("app.\(path)")
-            keys.insert("uninstall.\(path)")
-        }
-        return keys
+        let names = bundleIDs.filter { !$0.isEmpty }.map { "bundle." + $0 }
+        let identities = Set(names).union(paths.filter { !$0.isEmpty })
+        return Set(identities.flatMap { ["app." + $0, "uninstall." + $0] })
     }
 
     /// The map after removing the specified row keys.

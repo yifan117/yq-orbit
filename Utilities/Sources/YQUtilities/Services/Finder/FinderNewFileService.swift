@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Recheck configuration when presenting a destination picker.
 
 import AppKit
 import FinderSync
@@ -183,23 +184,32 @@ enum FinderNewFileService {
         DispatchQueue.global(qos: .userInitiated).async {
             let suggestedPath = FinderBridge.insertionLocationPath(requestPermission: false)
             FinderNewFileIO.onMain {
-                guard destinationPanel === panel else { return }
-                guard !quitting, io.isCurrent(ticket), enabled, extensionEnabled,
-                      items.contains(item) else { cancelDestinationPanel(); return }
-                if let suggestedPath {
-                    panel.directoryURL = URL(fileURLWithPath: suggestedPath, isDirectory: true)
-                }
-                NSApp.activate(ignoringOtherApps: true)
-                panel.begin { [weak panel] response in
-                    guard let panel, destinationPanel === panel else { return }
-                    destinationPanel = nil
-                    guard response == .OK, let directory = panel.url, !quitting,
-                          FinderNewFileRequest.isLocalDirectoryURL(directory) else { return }
-                    enqueueCreation(of: item, in: directory, ticket: ticket)
-                }
-                panel.makeKeyAndOrderFront(nil)
+                present(panel, for: item, ticket: ticket, suggestion: suggestedPath)
             }
         }
+    }
+
+    private static func present(_ panel: NSOpenPanel, for item: FinderNewFileItem,
+                                ticket: UUID, suggestion: String?) {
+        guard panel === destinationPanel else { return }
+        guard !quitting && io.isCurrent(ticket) && configured(item) else {
+            cancelDestinationPanel()
+            return
+        }
+        if let suggestion { panel.directoryURL = URL(fileURLWithPath: suggestion, isDirectory: true) }
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak panel] result in
+            guard let panel, panel === destinationPanel else { return }
+            destinationPanel = nil
+            guard result == .OK, let folder = panel.url, !quitting,
+                  FinderNewFileRequest.isLocalDirectoryURL(folder) else { return }
+            enqueueCreation(of: item, in: folder, ticket: ticket)
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private static func configured(_ item: FinderNewFileItem) -> Bool {
+        enabled && extensionEnabled && items.contains(item)
     }
 
     private static func enqueueCreation(of item: FinderNewFileItem, in directory: URL, ticket: UUID) {
@@ -207,7 +217,7 @@ enum FinderNewFileService {
         // I/O, recheck the main-thread configuration: a waiting request must
         // not run after disablement, editing or a permission reset.
         io.enqueueCreation(in: directory, ticket: ticket, isConfigured: {
-            enabled && extensionEnabled && items.contains(item)
+            configured(item)
         }) { directory in
             do {
                 _ = try FinderNewFileCreator.create(item, in: directory,

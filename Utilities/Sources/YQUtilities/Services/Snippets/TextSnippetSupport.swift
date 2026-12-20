@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Resolve date components independently and clamp editor offsets by bounded indexing.
 // Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
@@ -374,18 +375,9 @@ enum TextSnippetSupport {
         case .short, .medium, .long, .full:
             let formatter = DateFormatter()
             formatter.locale = locale
-            let dateStyle = systemStyle(style)
-            switch kind {
-            case .date:
-                formatter.dateStyle = dateStyle
-                formatter.timeStyle = .none
-            case .time:
-                formatter.dateStyle = .none
-                formatter.timeStyle = dateStyle
-            case .datetime:
-                formatter.dateStyle = dateStyle
-                formatter.timeStyle = dateStyle
-            }
+            let componentStyle = systemStyle(style)
+            formatter.dateStyle = kind == .time ? .none : componentStyle
+            formatter.timeStyle = kind == .date ? .none : componentStyle
             return formatter.dateFormat
         }
     }
@@ -513,11 +505,12 @@ enum TextSnippetSupport {
     /// the text since then leaves them pointing past the end; nil means
     /// nothing is tracked yet and the caret belongs at the end.
     static func selectionRange(in text: String, offsets: Range<Int>?) -> Range<String.Index> {
-        let count = text.count
-        let lower = min(max(offsets?.lowerBound ?? count, 0), count)
-        let upper = min(max(offsets?.upperBound ?? count, lower), count)
-        return text.index(text.startIndex, offsetBy: lower)
-            ..< text.index(text.startIndex, offsetBy: upper)
+        guard let offsets else { return text.endIndex..<text.endIndex }
+        let lower = max(0, offsets.lowerBound)
+        let upper = max(lower, offsets.upperBound)
+        let start = text.index(text.startIndex, offsetBy: lower, limitedBy: text.endIndex) ?? text.endIndex
+        let end = text.index(start, offsetBy: upper - lower, limitedBy: text.endIndex) ?? text.endIndex
+        return start..<end
     }
 
     /// Only a caret strictly inside a tag edits it. At either boundary

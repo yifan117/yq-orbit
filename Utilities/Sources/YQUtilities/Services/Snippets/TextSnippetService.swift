@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Unify trigger dispatch and stream Unicode key events through the expansion gate.
 
 import AppKit
 import AudioToolbox
@@ -291,20 +292,9 @@ final class TextSnippetService {
         guard event.getIntegerValueField(.eventSourceUserData) != Self.syntheticMarker else {
             return Unmanaged.passUnretained(event)
         }
-        // Password fields: the system enables secure input; typing there must
-        // stay exactly as typed, and the buffer must not remember any of it.
-        guard !IsSecureEventInputEnabled() else {
-            resetBuffer()
-            return Unmanaged.passUnretained(event)
-        }
-        // Visibility is mirrored behind the same lock as the buffer, so this
-        // callback never has to ask AppKit or wait for the main thread.
-        guard !inputLock.withLock({ libraryVisible || commandBarVisible }) else {
-            resetBuffer()
-            return Unmanaged.passUnretained(event)
-        }
-        // Shortcuts are commands, not text.
-        if !event.flags.intersection([.maskCommand, .maskControl]).isEmpty {
+        // Keep sensitive input, panel edits and command chords out of the buffer.
+        if IsSecureEventInputEnabled() || inputLock.withLock({ libraryVisible || commandBarVisible })
+            || !event.flags.intersection([.maskCommand, .maskControl]).isEmpty {
             resetBuffer()
             return Unmanaged.passUnretained(event)
         }
@@ -330,56 +320,30 @@ final class TextSnippetService {
         guard length > 0 else { return Unmanaged.passUnretained(event) }
         let typed = String(utf16CodeUnits: characters, count: length)
 
-        if let first = typed.first, TextSnippetSupport.delimiters.contains(first) {
-            // A delimiter can complete an afterDelimiter trigger. The typed
-            // delimiter is swallowed and kept after the replacement, either
-            // in the same paste or as the original key after typed injection.
-            let matched = inputLock.withLock { () -> (snippet: TextSnippet, deleteCount: Int, typedTrigger: String)? in
-                let match = TextSnippetSupport.expansionMatch(buffer: buffer,
-                                                              expansion: .afterDelimiter,
-                                                              snippets: delimiterSnippets,
-                                                              swallowed: "")
-                buffer = ""
-                return match
+        let delimiter = typed.first.map { TextSnippetSupport.delimiters.contains($0) } ?? false
+        typealias Match = (snippet: TextSnippet, deleteCount: Int, typedTrigger: String)
+        let match: Match? = inputLock.withLock {
+            if delimiter {
+                defer { buffer = "" }
+                return TextSnippetSupport.expansionMatch(buffer: buffer, expansion: .afterDelimiter,
+                                                         snippets: delimiterSnippets, swallowed: "")
             }
-            if let matched {
-                return expand(matched.snippet,
-                              deleteCount: matched.deleteCount,
-                              typedTrigger: matched.typedTrigger,
-                              trailingKeyCode: CGKeyCode(keyCode),
-                              trailingFlags: event.flags,
-                              trailingText: typed,
-                              failureKeyCode: CGKeyCode(keyCode))
-                    ? nil
-                    : Unmanaged.passUnretained(event)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
-        let matched = inputLock.withLock { () -> (snippet: TextSnippet, deleteCount: Int, typedTrigger: String)? in
             buffer = TextSnippetSupport.bufferAppending(buffer, typed: typed)
-            let match = TextSnippetSupport.expansionMatch(buffer: buffer,
-                                                          expansion: .immediate,
-                                                          snippets: immediateSnippets,
-                                                          swallowed: typed)
-            if match != nil { buffer = "" }
-            return match
+            guard let hit = TextSnippetSupport.expansionMatch(buffer: buffer, expansion: .immediate,
+                                                             snippets: immediateSnippets, swallowed: typed)
+            else { return nil }
+            buffer = ""
+            return hit
         }
-        if let matched {
-            // Suppress the final trigger event once the replacement path has
-            // accepted it. A busy transient paste fails open to normal typing.
-            return expand(matched.snippet,
-                          deleteCount: matched.deleteCount,
-                          typedTrigger: matched.typedTrigger,
-                          trailingKeyCode: nil,
-                          trailingFlags: [],
-                          trailingText: "",
-                          failureKeyCode: CGKeyCode(keyCode),
-                          failureFlags: event.flags)
-                ? nil
-                : Unmanaged.passUnretained(event)
-        }
-        return Unmanaged.passUnretained(event)
+        guard let match else { return Unmanaged.passUnretained(event) }
+        // A delimiter belongs after the replacement. Only an immediate
+        // trigger needs the original modifiers to replay a failed last key.
+        let code = CGKeyCode(keyCode)
+        let handled = expand(match.snippet, deleteCount: match.deleteCount, typedTrigger: match.typedTrigger,
+                             trailingKeyCode: delimiter ? code : nil, trailingFlags: delimiter ? event.flags : [],
+                             trailingText: delimiter ? typed : "", failureKeyCode: code,
+                             failureFlags: delimiter ? [] : event.flags)
+        return handled ? nil : Unmanaged.passUnretained(event)
     }
 
     // MARK: - Expansion
@@ -497,60 +461,50 @@ final class TextSnippetService {
         let source = CGEventSource(stateID: .hidSystemState)
         source?.userData = syntheticMarker
 
-        func post(_ event: CGEvent) {
-            event.post(tap: .cghidEventTap)
+        func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+            event?.flags = flags
+            return event
         }
-        func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], allowed: () -> Bool = { true }) {
-            for down in [true, false] {
-                guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down)
-                else { return }
-                event.flags = flags
-                if down && !allowed() { return }
-                post(event)
-            }
-        }
-        // A paste takes the trigger before it waits. If we cannot create
-        // the first Delete, leave the original key with the app instead.
-        let delete = CGKeyCode(kVK_Delete)
-        let firstDelete: (down: CGEvent, up: CGEvent)?
-        if deleteCount > 0 {
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: delete, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: delete, keyDown: false),
-                  pending() else { return false }
-            down.flags = []
-            up.flags = []
-            firstDelete = (down, up)
-        } else {
-            firstDelete = nil
+        func postKey(_ code: CGKeyCode, flags: CGEventFlags = [], allowed: () -> Bool = { true }) {
+            guard let press = key(code, down: true, flags: flags), allowed() else { return }
+            press.post(tap: .cghidEventTap)
+            key(code, down: false, flags: flags)?.post(tap: .cghidEventTap)
         }
 
-        // Asked right before the backspaces go out, so the count covers a
-        // completion the field shows by then. Typing waits while the field
-        // answers, so every question, up to five for a selection that looks
-        // like a completion, shares one short time limit. Runs on the main
-        // thread on the typed and the pasted path alike.
-        @discardableResult
-        func postDeletes(commit: () -> Bool = { true }) -> Bool {
-            // Only ask the app we just checked. Never recheck after measuring
-            // the selection, when a disappearing suggestion changes the count.
+        // Prepare the first pair before accepting a deferred paste. The pair
+        // must be usable before any irreversible edit is made.
+        let delete = CGKeyCode(kVK_Delete)
+        var firstPair: [CGEvent] = []
+        if deleteCount > 0 {
+            guard let press = key(delete, down: true, flags: []),
+                  let release = key(delete, down: false, flags: []), pending() else { return false }
+            firstPair = [press, release]
+        }
+
+        func deletionCount(pid: pid_t?) -> Int {
+            guard let pid, let focus = SelectedTextReader.focusedTextSelection(processID: pid, timeout: 0.15)
+            else { return deleteCount }
+            return TextSnippetSupport.triggerDeleteCount(deleteCount, typed: typedTrigger,
+                                                         focusedSelection: (focus.range, focus.textLength)) {
+                focus.text(in: $0)
+            }
+        }
+
+        func erase(admit: () -> Bool) -> Bool {
             let target = destination?()
             guard target?.valid != false else { return false }
-            guard let firstDelete else { return true }
-            let pid = target == nil && !ownWindowIsKey
-                ? NSWorkspace.shared.frontmostApplication?.processIdentifier : target?.pid
-            let selection = pid.flatMap {
-                SelectedTextReader.focusedTextSelection(processID: $0, timeout: 0.15)
+            if firstPair.isEmpty { return true }
+            var pid = target?.pid
+            if target == nil && !ownWindowIsKey {
+                pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
             }
-            let count = TextSnippetSupport.triggerDeleteCount(
-                deleteCount, typed: typedTrigger,
-                focusedSelection: selection.map { (range: $0.range, textLength: $0.textLength) }
-            ) { selection?.text(in: $0) }
-            // The selection and its preceding text can both take us past
-            // the deadline. Decide once, immediately before the first post.
-            guard commit() else { return false }
-            post(firstDelete.down)
-            post(firstDelete.up)
-            for _ in 1..<count { postKey(delete) }
+            let total = deletionCount(pid: pid)
+            // Accessibility can take us past the deadline. Commit exactly
+            // once, after measurement and just before the first Delete.
+            guard admit() else { return false }
+            for event in firstPair { event.post(tap: .cghidEventTap) }
+            for _ in 1..<total { postKey(delete) }
             return true
         }
 
@@ -571,11 +525,11 @@ final class TextSnippetService {
                 payload,
                 admit: commit,
                 prepareShortcut: {
-                    if let firstDelete {
-                        firstDelete.down.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                        firstDelete.up.timestamp = firstDelete.down.timestamp
+                    if !firstPair.isEmpty {
+                        let timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                        for event in firstPair { event.timestamp = timestamp }
                     }
-                    return postDeletes()
+                    return erase(admit: { true })
                 },
                 willPostShortcut: {
                     releasedPlainPaste = PastePlainService.shared.releaseForStandardPaste()
@@ -593,37 +547,41 @@ final class TextSnippetService {
             )
         }
 
+        var unclaimed = deleteCount == 0
         if deleteCount > 0 {
-            guard postDeletes(commit: commit) else { return false }
+            guard erase(admit: commit) else { return false }
         } else if text.isEmpty {
             guard destination?().valid != false, commit() else { return false }
         }
 
-        // Typed injection instead of pasting: the clipboard stays untouched.
-        // Keystroke events carry at most ~20 UTF-16 units reliably.
-        let units = Array(text.utf16)
-        var index = 0
-        while index < units.count {
-            var end = min(index + 20, units.count)
-            // Never split a surrogate pair across chunks: two lone halves in
-            // separate events render as replacement characters in some apps.
-            if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) {
-                end -= 1
-            }
-            let chunk = Array(units[index..<end])
+        // Pack whole scalars into 20-unit events. Keep memory bounded even
+        // when the replacement contains a long clipboard variable.
+        func send(_ units: [UInt16]) -> Bool {
             for down in [true, false] {
-                let first = deleteCount == 0 && index == 0 && down
                 guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
-                    if first { return false }
+                    if unclaimed && down { return false }
                     continue
                 }
-                event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                // With a single-key trigger there was no Delete to claim it.
-                if first && (destination?().valid == false || !commit()) { return false }
-                post(event)
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                if unclaimed && down {
+                    guard destination?().valid != false, commit() else { return false }
+                    unclaimed = false
+                }
+                event.post(tap: .cghidEventTap)
             }
-            index = end
+            return true
         }
+        var chunk: [UInt16] = []
+        chunk.reserveCapacity(20)
+        for scalar in text.unicodeScalars {
+            let units = scalar.utf16
+            if chunk.count + units.count > 20 {
+                guard send(chunk) else { return false }
+                chunk.removeAll(keepingCapacity: true)
+            }
+            chunk.append(contentsOf: units)
+        }
+        if !chunk.isEmpty && !send(chunk) { return false }
 
         if let trailingKeyCode {
             postKey(trailingKeyCode, flags: trailingFlags)

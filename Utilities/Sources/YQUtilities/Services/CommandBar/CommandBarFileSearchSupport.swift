@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 // Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
@@ -40,12 +41,11 @@ enum CommandBarFileSearchSupport {
     /// worth asking. Every word has to appear in the file's name, in any
     /// order, which is what makes "annual report" find "Report annual.pdf".
     static func expression(for query: String) -> String? {
-        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !words.isEmpty,
-              query.trimmingCharacters(in: .whitespaces).count >= shortestQuery
-        else { return nil }
-        let clauses = words.map { "kMDItemFSName == \"*\(escaped($0))*\"cd" }
-        return clauses.joined(separator: " && ")
+        guard query.trimmingCharacters(in: .whitespaces).count >= shortestQuery else { return nil }
+        let clauses = query.split(whereSeparator: \.isWhitespace).map { word in
+            "kMDItemFSName == \"*" + escaped(String(word)) + "*\"cd"
+        }
+        return clauses.isEmpty ? nil : clauses.joined(separator: " && ")
     }
 
     /// What a word has to look like inside that expression. The wildcards are
@@ -121,16 +121,15 @@ enum CommandBarFileSearchSupport {
     /// Package status comes from filesystem metadata rather than a suffix
     /// list, so a package type this app has never seen is still sealed.
     static func isOfferable(path: String, isPackage: (String) -> Bool) -> Bool {
-        let standardizedPath = standardized(path)
-        let components = standardizedPath.split(separator: "/").map(String.init)
-        guard let last = components.last, !last.hasPrefix(".") else { return false }
-        var ancestor = ""
-        for component in components.dropLast() {
-            if component.hasPrefix(".") { return false }
-            ancestor += "/" + component
-            if isPackage(ancestor) { return false }
+        let parts = standardized(path).split(separator: "/")
+        guard let leaf = parts.last, !leaf.hasPrefix(".") else { return false }
+        var prefix = ""
+        return parts.dropLast().allSatisfy { part in
+            guard !part.hasPrefix(".") else { return false }
+            prefix.append("/")
+            prefix.append(contentsOf: part)
+            return !isPackage(prefix)
         }
-        return true
     }
 
     /// Whether one of the names the person never wants to see stands in this
@@ -201,10 +200,11 @@ enum CommandBarFileSearchSupport {
     /// One path or pattern per line, which is what makes the lists readable in
     /// a settings export and easy to paste into.
     static func decodeList(_ raw: String) -> [String] {
-        var seen = Set<String>()
-        return raw.split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        var unique = Set<String>()
+        return raw.split(separator: "\n").compactMap { line in
+            let value = line.trimmingCharacters(in: .whitespaces)
+            return !value.isEmpty && unique.insert(value).inserted ? value : nil
+        }
     }
 
     static func encodeList(_ items: [String]) -> String {

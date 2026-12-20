@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Decide attribution separately from exclusion and rotate the observation window once.
 
 import AppKit
 import Combine
@@ -121,19 +122,19 @@ final class ClipboardIgnoredApps: ObservableObject {
                               historyPanelIsKey: Bool, historyPanelClosing: Bool)
         -> (excluded: Bool, bundleID: String?, fromHistoryPanel: Bool) {
         guard historyIsRunning else { return (false, nil, false) }
-        // An empty mark is the convention for a writer that does not know,
-        // and nothing longer than 255 bytes is a bundle identifier.
-        let trimmed = declared?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let mark = trimmed.isEmpty || trimmed.utf8.count > 255 ? nil : trimmed
-        let fromHistoryPanel = mark == nil && (historyPanelWasKey || historyPanelIsKey)
-        let guessed = candidates.count == 1 && !fromHistoryPanel ? candidates.first : nil
-        let named: String? = mark.map { $0 == ownBundleID ? nil : $0 } ?? guessed
-        let source = (excluded: !candidates.isDisjoint(with: lookup) || mark.map { lookup.contains($0) } == true,
-                      bundleID: remote ? nil : named,
-                      fromHistoryPanel: fromHistoryPanel)
-        candidates = Self.frontmostBundleID().map { [$0] } ?? []
-        historyPanelWasKey = historyPanelIsKey && !historyPanelClosing
-        return source
+        defer {
+            candidates = Self.frontmostBundleID().map { [$0] } ?? []
+            historyPanelWasKey = historyPanelIsKey && !historyPanelClosing
+        }
+        let blocked = !lookup.isDisjoint(with: candidates)
+        if let writer = declared?.trimmingCharacters(in: .whitespacesAndNewlines),
+           (1...255).contains(writer.utf8.count) {
+            let hideName = remote || writer == ownBundleID
+            return (blocked || lookup.contains(writer), hideName ? nil : writer, false)
+        }
+        if historyPanelIsKey || historyPanelWasKey { return (blocked, nil, true) }
+        guard !remote, candidates.count == 1 else { return (blocked, nil, false) }
+        return (blocked, candidates.first, false)
     }
 
     private static func frontmostBundleID() -> String? {

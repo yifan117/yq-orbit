@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 // Modified by YQ Software Solutions on 2026-12-20.
 
 import CryptoKit
@@ -301,13 +302,14 @@ enum CommandBarSearch {
         guard CFStringTransform(romanized, nil, kCFStringTransformMandarinLatin, false),
               romanized as String != title else { return "" }
         CFStringTransform(romanized, nil, kCFStringTransformStripDiacritics, false)
-        let syllables = (romanized as String)
-            .split { !$0.isLetter && !$0.isNumber }
-            .map { $0.lowercased() }
-        guard !syllables.isEmpty else { return "" }
-        let joined = syllables.joined()
-        let initials = String(syllables.compactMap(\.first))
-        return joined == initials ? joined : joined + " " + initials
+        var spelling = ""
+        var initials = ""
+        for part in (romanized as String).split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let word = part.lowercased()
+            spelling += word
+            if let initial = word.first { initials.append(initial) }
+        }
+        return spelling == initials ? spelling : spelling + " " + initials
     }
 
     static func applicationKeywords(title: String,
@@ -327,34 +329,33 @@ enum CommandBarSearch {
     /// every language: the verb is whatever the format says around the name,
     /// and languages written without spaces match by containment.
     static func matchesVerb(_ query: String, in formats: [String]) -> Bool {
-        formats.contains { format in
-            if matchesVerb(query, in: format) { return true }
-            // Japanese can place the verb directly after the app name. Match
-            // the format's fixed ends too, without admitting a name alone.
-            let pieces = format.components(separatedBy: "%@")
-            guard pieces.count == 2 else { return false }
-            let prefix = normalized(pieces[0]), suffix = normalized(pieces[1])
-            guard !prefix.isEmpty || !suffix.isEmpty else { return false }
-            let text = normalized(query)
-            return text.hasPrefix(prefix) && text.hasSuffix(suffix)
+        let text = normalized(query)
+        for format in formats {
+            if containsVerb(text, format: format) { return true }
+            // Some translations attach one or both ends directly to the app name.
+            let sides = format.components(separatedBy: "%@")
+            guard sides.count == 2 else { continue }
+            let start = normalized(sides[0])
+            let end = normalized(sides[1])
+            if !(start.isEmpty && end.isEmpty), text.hasPrefix(start), text.hasSuffix(end) { return true }
         }
+        return false
     }
 
     static func matchesVerb(_ query: String, in format: String) -> Bool {
-        let verb = normalized(format.replacingOccurrences(of: "%@", with: " "))
+        containsVerb(normalized(query), format: format)
+    }
+
+    private static func containsVerb(_ text: String, format: String) -> Bool {
+        let words = normalized(format.replacingOccurrences(of: "%@", with: " "))
             .trimmingCharacters(in: .whitespaces)
-        guard !verb.isEmpty else { return false }
-        let normalizedQuery = normalized(query)
-        guard !normalizedQuery.isEmpty else { return false }
-        for token in normalizedQuery.split(separator: " ").map(String.init) where token.count >= 2 {
-            for word in verb.split(separator: " ").map(String.init) {
-                if word.hasPrefix(token) || token.hasPrefix(word) { return true }
-            }
-            // Japanese, Chinese and Korean write the verb against the name
-            // with no space to split on.
-            if verb.contains(token) { return true }
+        guard !words.isEmpty else { return false }
+        let parts = words.split(separator: " ")
+        return text.split(separator: " ").contains { token in
+            guard token.count >= 2 else { return false }
+            if words.contains(String(token)) { return true }
+            return parts.contains { token.hasPrefix($0) || $0.hasPrefix(token) }
         }
-        return false
     }
 
     /// Where a color typed on its own goes in the list. It leads, unless a row
@@ -969,32 +970,30 @@ enum CommandBarAppSort {
                              title: (Item) -> String, key: (Item) -> String,
                              aliases: [String: String], shortcuts: [String: GlobalShortcut],
                              pins: Set<String>) -> [Item] {
-        func text(_ item: Item) -> String? {
+        // Snapshot the selected field once per app. Empty cells always trail
+        // populated cells, and equal fields always use ascending display names.
+        let rows = items.map { item -> (item: Item, name: String, value: String?, pinned: Bool) in
+            let name = title(item)
             switch column {
-            case .name: return title(item)
-            case .alias: return aliases[key(item)].flatMap { $0.isEmpty ? nil : $0 }
-            case .shortcut: return shortcuts[key(item)]?.displayString
-            case .pinned: return nil
+            case .name: return (item, name, name, false)
+            case .alias:
+                let alias = aliases[key(item)]
+                return (item, name, alias?.isEmpty == true ? nil : alias, false)
+            case .shortcut: return (item, name, shortcuts[key(item)]?.displayString, false)
+            case .pinned: return (item, name, nil, pins.contains(key(item)))
             }
         }
-        func byTitle(_ lhs: Item, _ rhs: Item) -> Bool {
-            title(lhs).localizedStandardCompare(title(rhs)) == .orderedAscending
-        }
-        return items.sorted { lhs, rhs in
-            if column == .pinned {
-                let left = pins.contains(key(lhs)), right = pins.contains(key(rhs))
-                if left != right { return ascending ? left : right }
-                return byTitle(lhs, rhs)
+        return rows.sorted { a, b in
+            if a.pinned != b.pinned { return a.pinned == ascending }
+            if let left = a.value, let right = b.value {
+                let comparison = left.localizedStandardCompare(right)
+                if comparison != .orderedSame {
+                    return comparison == (ascending ? .orderedAscending : .orderedDescending)
+                }
+            } else if (a.value == nil) != (b.value == nil) {
+                return a.value != nil
             }
-            switch (text(lhs), text(rhs)) {
-            case (nil, nil): return byTitle(lhs, rhs)
-            case (nil, _): return false
-            case (_, nil): return true
-            case let (left?, right?):
-                let order = left.localizedStandardCompare(right)
-                if order == .orderedSame { return byTitle(lhs, rhs) }
-                return ascending ? order == .orderedAscending : order == .orderedDescending
-            }
-        }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }.map(\.item)
     }
 }

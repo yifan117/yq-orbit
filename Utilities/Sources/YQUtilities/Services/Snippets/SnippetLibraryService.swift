@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Centralise library key handling and modifier release scheduling.
 
 import AppKit
 import Carbon.HIToolbox
@@ -189,31 +190,20 @@ final class SnippetLibraryService: ObservableObject {
     /// (PastePlain's proven dance). Secure input means a password field:
     /// nothing may be typed there.
     private func postWhenModifiersReleased(text: String, attempt: Int) {
-        let held = CGEventSource.flagsState(.combinedSessionState)
-            .intersection([.maskCommand, .maskAlternate, .maskShift, .maskControl])
-        // A modifier still pinned after ~1.5 s means the keyboard never came
-        // clean; typing anyway would turn every character into a shortcut in
-        // the target app. Give up audibly instead.
-        if attempt >= 100 {
-            NSSound.beep()
-            return
-        }
-        guard held.isEmpty else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+        let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskShift, .maskControl]
+        let ready = CGEventSource.flagsState(.combinedSessionState).intersection(modifiers).isEmpty
+        guard attempt < 100 else { return NSSound.beep() }
+        // Poll held modifiers, then allow one settling interval. Secure input
+        // is checked at dispatch, even if the delay outlives the panel.
+        let delay = ready ? 0.06 : 0.015
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard ready else {
                 self?.postWhenModifiersReleased(text: text, attempt: attempt + 1)
-            }
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            guard !IsSecureEventInputEnabled() else {
-                NSSound.beep()
                 return
             }
-            TextSnippetService.postExpansion(deleteCount: 0,
-                                             typedTrigger: "",
-                                             text: text,
-                                             trailingKeyCode: nil,
-                                             trailingFlags: [])
+            guard !IsSecureEventInputEnabled() else { return NSSound.beep() }
+            TextSnippetService.postExpansion(deleteCount: 0, typedTrigger: "", text: text,
+                                             trailingKeyCode: nil, trailingFlags: [])
         }
     }
 
@@ -279,43 +269,26 @@ final class SnippetLibraryService: ObservableObject {
 
     // MARK: - Monitors
 
+    private func handleLibraryKey(_ event: NSEvent, in panel: NSPanel) -> Bool {
+        // Return, Escape and arrows belong to the input method during composition.
+        if (panel.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+        switch Int(event.keyCode) {
+        case kVK_Escape: hide()
+        case kVK_Return, kVK_ANSI_KeypadEnter: insertSelection()
+        case kVK_UpArrow: moveSelection(by: -1)
+        case kVK_DownArrow: moveSelection(by: 1)
+        default:
+            guard event.modifierFlags.contains(.command), let row = Self.digitIndex(for: event.keyCode)
+            else { return false }
+            insert(at: row)
+        }
+        return true
+    }
     private func installMonitors(for panel: NSPanel) {
         removeMonitors()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
             guard let self, let panel, event.window === panel else { return event }
-
-            // While an input method is composing, Return confirms the
-            // candidate, the arrows walk it and Esc drops it. The panel edits
-            // through a field editor, so the marked range lives there; taking
-            // those keys would leave the search field unusable in Chinese,
-            // Japanese and Korean, so composition always wins.
-            if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() {
-                return event
-            }
-
-            switch Int(event.keyCode) {
-            case kVK_Escape:
-                self.hide()
-                return nil
-            case kVK_Return, kVK_ANSI_KeypadEnter:
-                self.insertSelection()
-                return nil
-            case kVK_UpArrow:
-                self.moveSelection(by: -1)
-                return nil
-            case kVK_DownArrow:
-                self.moveSelection(by: 1)
-                return nil
-            default:
-                // Plain digits belong to the search text; only ⌘1…⌘9 insert
-                // by position.
-                if event.modifierFlags.contains(.command),
-                   let index = Self.digitIndex(for: event.keyCode) {
-                    self.insert(at: index)
-                    return nil
-                }
-                return event
-            }
+            return self.handleLibraryKey(event, in: panel) ? nil : event
         }
         let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
@@ -349,18 +322,12 @@ final class SnippetLibraryService: ObservableObject {
     }
 
     private func removeMonitors() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+        for monitor in [keyMonitor, localClickMonitor, outsideClickMonitor].compactMap({ $0 }) {
+            NSEvent.removeMonitor(monitor)
         }
-        if let localClickMonitor {
-            NSEvent.removeMonitor(localClickMonitor)
-            self.localClickMonitor = nil
-        }
-        if let outsideClickMonitor {
-            NSEvent.removeMonitor(outsideClickMonitor)
-            self.outsideClickMonitor = nil
-        }
+        keyMonitor = nil
+        localClickMonitor = nil
+        outsideClickMonitor = nil
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
@@ -372,17 +339,10 @@ final class SnippetLibraryService: ObservableObject {
     }
 
     private static func digitIndex(for keyCode: UInt16) -> Int? {
-        switch Int(keyCode) {
-        case kVK_ANSI_1, kVK_ANSI_Keypad1: return 0
-        case kVK_ANSI_2, kVK_ANSI_Keypad2: return 1
-        case kVK_ANSI_3, kVK_ANSI_Keypad3: return 2
-        case kVK_ANSI_4, kVK_ANSI_Keypad4: return 3
-        case kVK_ANSI_5, kVK_ANSI_Keypad5: return 4
-        case kVK_ANSI_6, kVK_ANSI_Keypad6: return 5
-        case kVK_ANSI_7, kVK_ANSI_Keypad7: return 6
-        case kVK_ANSI_8, kVK_ANSI_Keypad8: return 7
-        case kVK_ANSI_9, kVK_ANSI_Keypad9: return 8
-        default: return nil
-        }
+        let keys = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                    kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+        let keypad = [kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+                      kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9]
+        return keys.firstIndex(of: Int(keyCode)) ?? keypad.firstIndex(of: Int(keyCode))
     }
 }

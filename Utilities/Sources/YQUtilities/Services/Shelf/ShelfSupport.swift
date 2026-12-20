@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Separate file identity decisions from batch resolution and share the restore budget.
 
 // Updated 20 December 2026 by YQ Software Solutions. Rework Shelf selection,
 // drag gestures, reveal order, tile layout and click handling.
@@ -546,70 +547,64 @@ enum ShelfFileResolution {
                         isPackageAt: (URL) -> Bool = isPackage,
                         resolveBookmark: (Data) -> String? = ShelfPersistenceSupport.resolvedBookmarkPath,
                         isCancelled: () -> Bool = { false }) -> Result {
-        var result = Result()
-        var packageFlags: [URL: Bool] = [:]
-        func notePackageContent(_ url: URL) {
-            guard wantsPackageContent, !result.containsPackageContent else { return }
-            result.containsPackageContent = ShelfInteractionSupport.isInsidePackage(url) { ancestor in
-                if let flag = packageFlags[ancestor] { return flag }
-                let flag = isPackageAt(ancestor)
-                packageFlags[ancestor] = flag
-                return flag
-            }
+        var output = Result()
+        var packages = [URL: Bool]()
+        func package(_ ancestor: URL) -> Bool {
+            if let known = packages[ancestor] { return known }
+            let value = isPackageAt(ancestor)
+            packages[ancestor] = value
+            return value
         }
-        func retireIfMissingForever(_ url: URL, _ id: UUID) {
-            guard isMissingForever(url, presence: presence) else { return }
-            result.missingIDs.append(id)
-        }
-        for candidate in candidates {
-            if isCancelled() { return Result(cancelled: true) }
-            guard isLocalFile(candidate.url) else { continue }
-            // With no bookmark the first lookup defines the gesture's file.
-            // Even the presence check can outlive a rename on a slow provider.
-            let pathOnlyReference = bindMenuFiles && candidate.bookmark == nil
-                ? fileReference(to: candidate.url) : nil
-            let current = presence(candidate.url.path)
-            if current == .present {
-                let reference: NSURL?
-                if bindMenuFiles || candidate.hasSavedIdentity {
-                    reference = pathOnlyReference ?? candidate.verifiedReference(to: candidate.url)
-                    guard reference != nil else { continue }
-                } else {
-                    reference = nil
+        for input in candidates {
+            guard !isCancelled() else { return Result(cancelled: true) }
+            switch locate(input, bind: bindMenuFiles, presence: presence, lookup: resolveBookmark) {
+            case .unavailable: continue
+            case .missing:
+                if isMissingForever(input.url, presence: presence) { output.missingIDs.append(input.id) }
+            case .found(let file):
+                output.living.append(file)
+                if wantsPackageContent && !output.containsPackageContent {
+                    output.containsPackageContent = ShelfInteractionSupport.isInsidePackage(file.url, isPackage: package)
                 }
-                result.living.append(File(id: candidate.id, url: candidate.url,
-                                          healed: false, bookmark: nil, reference: reference))
-                notePackageContent(candidate.url)
-                continue
-            }
-            // A permission or provider error says nothing about the file, so
-            // the candidate is neither retired nor healed from a bookmark that
-            // may be pointing at the same unreadable path.
-            guard current == .absent else { continue }
-            // The path died; its bookmark gets one chance to find it again.
-            guard let bookmark = candidate.bookmark,
-                  let path = resolveBookmark(bookmark) else {
-                retireIfMissingForever(candidate.url, candidate.id)
-                continue
-            }
-            switch presence(path) {
-            case .present:
-                let healed = URL(fileURLWithPath: path)
-                let refreshed = Self.bookmark(for: healed)
-                // A replacement or an unverifiable move is not proof of deletion.
-                guard let reference = candidate.verifiedReference(to: healed, refreshed: refreshed) else { continue }
-                result.living.append(File(id: candidate.id, url: healed, healed: true,
-                                          bookmark: refreshed ?? bookmark, reference: reference))
-                notePackageContent(healed)
-            case .unknown:
-                // The bookmark names a file the process cannot read right
-                // now; that is not proof the file is gone.
-                continue
-            case .absent:
-                retireIfMissingForever(candidate.url, candidate.id)
             }
         }
-        return isCancelled() ? Result(cancelled: true) : result
+        return isCancelled() ? Result(cancelled: true) : output
+    }
+
+    private enum Location {
+        case found(File), missing, unavailable
+    }
+
+    private static func locate(_ item: Candidate, bind: Bool,
+                               presence: (String) -> Presence, lookup: (Data) -> String?) -> Location {
+        let original = item.url
+        guard isLocalFile(original) else { return .unavailable }
+        // Capture a path-only menu identity before probing a potentially slow provider.
+        let initial = bind && item.bookmark == nil ? fileReference(to: original) : nil
+        switch presence(original.path) {
+        case .unknown: return .unavailable
+        case .present:
+            var file = File(id: item.id, url: original, healed: false, bookmark: nil)
+            if bind || item.hasSavedIdentity {
+                guard let identity = initial ?? item.verifiedReference(to: original) else { return .unavailable }
+                file.reference = identity
+            }
+            return .found(file)
+        case .absent:
+            guard let saved = item.bookmark, let path = lookup(saved) else { return .missing }
+            switch presence(path) {
+            case .unknown: return .unavailable
+            case .absent: return .missing
+            case .present:
+                let destination = URL(fileURLWithPath: path)
+                let fresh = bookmark(for: destination)
+                guard let identity = item.verifiedReference(to: destination, refreshed: fresh) else {
+                    return .unavailable
+                }
+                return .found(File(id: item.id, url: destination, healed: true,
+                                   bookmark: fresh ?? saved, reference: identity))
+            }
+        }
     }
 
     /// The same resolution on a background queue; completion runs there too.
@@ -906,12 +901,15 @@ enum ShelfPasteboardSupport {
     /// promised pasteboard items in order; a receiver without one goes last.
     static func mergedItemIndices(companionPositions: [Int], receiverIndices: [Int],
                                   promisePositions: [Int]) -> [Int] {
-        let positions = companionPositions + receiverIndices.map { index in
-            promisePositions.indices.contains(index) ? promisePositions[index] : Int.max
+        var buckets: [Int: [Int]] = [:]
+        for (offset, position) in companionPositions.enumerated() {
+            buckets[position, default: []].append(offset)
         }
-        return positions.indices.sorted {
-            positions[$0] == positions[$1] ? $0 < $1 : positions[$0] < positions[$1]
+        for (offset, receiver) in receiverIndices.enumerated() {
+            let key = promisePositions.indices.contains(receiver) ? promisePositions[receiver] : Int.max
+            buckets[key, default: []].append(companionPositions.count + offset)
         }
+        return buckets.keys.sorted().flatMap { buckets[$0] ?? [] }
     }
 
     static let filePromiseTypeIdentifiers: Set<String> = {
@@ -971,14 +969,15 @@ enum ShelfPasteboardSupport {
     /// Only modern promises identify a single file. A legacy batch may
     /// advertise one type even when it will deliver several files.
     static func chromiumInlineImageType(itemTypes: [String], promisedTypes: [String]) -> String? {
-        guard itemTypes.contains("org.chromium.chromium-initiated-drag"),
-              itemTypes.contains("com.apple.pasteboard.promised-file-url"),
-              itemTypes.contains("com.apple.pasteboard.promised-file-content-type"),
-              !itemTypes.contains("Apple files promise pasteboard type"),
-              !itemTypes.contains("public.file-url"),
-              promisedTypes.count == 1, let type = promisedTypes.first,
-              imageExtensions[type] != nil, itemTypes.contains(type) else { return nil }
-        return type
+        guard promisedTypes.count == 1, let format = promisedTypes.first,
+              imageExtensions.keys.contains(format) else { return nil }
+        let offered = Set(itemTypes)
+        let required = ["org.chromium.chromium-initiated-drag", format,
+                        "com.apple.pasteboard.promised-file-url",
+                        "com.apple.pasteboard.promised-file-content-type"]
+        guard offered.isSuperset(of: required),
+              offered.isDisjoint(with: ["Apple files promise pasteboard type", "public.file-url"]) else { return nil }
+        return format
     }
 
     private static let imageExtensions = [
@@ -989,54 +988,66 @@ enum ShelfPasteboardSupport {
     /// ImageIO can identify and even render a truncated image. Check the
     /// container boundaries as well as the actual format and a decoded frame.
     static func matchesInlineImage(_ data: Data, type: String) -> Bool {
-        switch type {
-        case "public.png":
-            guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
-                  data.suffix(12) == Data([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]) else { return false }
-        case "public.jpeg":
-            guard data.starts(with: [0xff, 0xd8, 0xff]), data.suffix(2) == Data([0xff, 0xd9]) else { return false }
-        case "org.webmproject.webp":
-            guard data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WEBP".utf8),
-                  data.dropFirst(4).prefix(4).reversed().reduce(0, { $0 * 256 + Int($1) }) == data.count - 8
-            else { return false }
-        case "com.compuserve.gif":
-            guard data.starts(with: "GIF87a".utf8) || data.starts(with: "GIF89a".utf8),
-                  data.last == 0x3b else { return false }
-        default: return false
-        }
+        guard completeContainer(data, format: type),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == type, CGImageSourceGetCount(source) > 0,
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary? else { return false }
+        guard let width = metadata[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = metadata[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              width <= 40_000_000 / height else { return false }
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceThumbnailMaxPixelSize: 32] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetType(source) as String? == type, CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?,
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 40_000_000 / height,
-              CGImageSourceCreateThumbnailAtIndex(source, 0, options) != nil else { return false }
+        if CGImageSourceCreateThumbnailAtIndex(source, 0, options) == nil { return false }
         return CGImageSourceGetStatus(source) == .statusComplete
             && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
+    }
+
+    private static func completeContainer(_ data: Data, format: String) -> Bool {
+        func framed(by header: [UInt8], ending: [UInt8]) -> Bool {
+            data.starts(with: header) && data.suffix(ending.count).elementsEqual(ending)
+        }
+        switch format {
+        case "public.jpeg":
+            return framed(by: [0xff, 0xd8, 0xff], ending: [0xff, 0xd9])
+        case "public.png":
+            return framed(by: [137, 80, 78, 71, 13, 10, 26, 10],
+                          ending: [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+        case "com.compuserve.gif":
+            return data.last == 0x3b && ["GIF87a", "GIF89a"].contains { data.starts(with: $0.utf8) }
+        case "org.webmproject.webp":
+            guard data.count >= 12, data.starts(with: "RIFF".utf8),
+                  data.dropFirst(8).starts(with: "WEBP".utf8) else { return false }
+            let length = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
+            return Int(UInt32(littleEndian: length)) == data.count - 8
+        default: return false
+        }
     }
 
     /// Use the URL only for a display name. Split before decoding so an
     /// encoded slash cannot turn one component into a different path.
     static func inlineImageFileName(sourceURL: URL?, type: String, fallbackBase: String) -> String? {
-        guard let extensions = imageExtensions[type], let preferred = extensions.first else { return nil }
-        let fallback = "\(fallbackBase).\(preferred)"
-        guard let sourceURL, let parts = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false),
-              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
-              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil,
-              let name = parts.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
-                .last.flatMap({ String($0).removingPercentEncoding }),
-              !name.isEmpty, name.utf8.count <= 200, !name.contains(".."),
-              name == name.trimmingCharacters(in: CharacterSet(charactersIn: ". ")),
-              name.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0)
-                  || " ._-+()[]@,".unicodeScalars.contains($0) }) else { return fallback }
-        let suffix = (name as NSString).pathExtension.lowercased()
-        if extensions.contains(suffix) { return name }
-        let imageSuffix = imageExtensions.values.contains { $0.contains(suffix) }
-            || ["bmp", "tif", "tiff", "avif", "heif", "heic", "svg"].contains(suffix)
-        let base = imageSuffix ? (name as NSString).deletingPathExtension : name
-        return "\(base).\(preferred)"
+        guard let allowed = imageExtensions[type], let standard = allowed.first else { return nil }
+        guard let sourceURL, let name = displayName(from: sourceURL) else { return fallbackBase + "." + standard }
+        let file = name as NSString
+        let ext = file.pathExtension.lowercased()
+        if allowed.contains(ext) { return name }
+        let other = ["bmp", "tif", "tiff", "avif", "heif", "heic", "svg"]
+        let replace = other.contains(ext) || imageExtensions.values.contains { $0.contains(ext) }
+        return (replace ? file.deletingPathExtension : name) + "." + standard
+    }
+
+    private static func displayName(from url: URL) -> String? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil else { return nil }
+        let path = parts.percentEncodedPath
+        let start = path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex
+        guard let name = path[start...].removingPercentEncoding, (1...200).contains(name.utf8.count),
+              !name.contains(".."), name.trimmingCharacters(in: CharacterSet(charactersIn: ". ")) == name else {
+            return nil
+        }
+        let accepted = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " ._-+()[]@,"))
+        return name.unicodeScalars.allSatisfy(accepted.contains) ? name : nil
     }
 }
 
@@ -1597,9 +1608,24 @@ enum ShelfPersistenceSupport {
     static func sanitized(_ items: [ShelfPersistedItem],
                           fileExists: (String) -> Bool,
                           resolveBookmark: (Data) -> String? = { _ in nil }) -> [ShelfPersistedItem] {
-        var remainingLeaves = maxLeaves
-        return sanitized(items, depth: 0, remainingLeaves: &remainingLeaves,
-                         fileExists: fileExists, resolveBookmark: resolveBookmark)
+        var budget = maxLeaves
+        func visit(_ rows: [ShelfPersistedItem], level: Int) -> [ShelfPersistedItem] {
+            guard level < maxDepth else { return [] }
+            var kept: [ShelfPersistedItem] = []
+            for row in rows {
+                if budget == 0 { break }
+                if row.kind == .batch {
+                    let children = visit(row.children ?? [], level: level + 1)
+                    guard let pile = restoredPile(row, containing: children) else { continue }
+                    kept.append(pile)
+                } else if let leaf = restoredLeaf(row, exists: fileExists, lookup: resolveBookmark) {
+                    kept.append(leaf)
+                    budget -= 1
+                }
+            }
+            return kept
+        }
+        return visit(items, level: 0)
     }
 
     /// For a path under /Volumes, the volume root directory that must exist
@@ -1624,64 +1650,42 @@ enum ShelfPersistenceSupport {
         return url.path
     }
 
-    private static func sanitized(_ items: [ShelfPersistedItem],
-                                  depth: Int,
-                                  remainingLeaves: inout Int,
-                                  fileExists: (String) -> Bool,
-                                  resolveBookmark: (Data) -> String?) -> [ShelfPersistedItem] {
-        guard depth < maxDepth else { return [] }
-        var result: [ShelfPersistedItem] = []
-        for item in items {
-            guard remainingLeaves > 0 else { break }
-            switch item.kind {
-            case .file:
-                guard let path = item.path, ShelfFileResolution.isAbsolutePath(path) else { continue }
-                var keptPath = path
-                var keptTitle = item.title
-                if !fileExists(path) {
-                    guard let bookmark = item.bookmark,
-                          let healed = resolveBookmark(bookmark),
-                          fileExists(healed) else { continue }
-                    // A race at the new path must leave the original record
-                    // available for a later retry, including its pin and title.
-                    if item.restoredFile?.verifiedReference(to: URL(fileURLWithPath: healed)) != nil {
-                        keptPath = healed
-                        keptTitle = (healed as NSString).lastPathComponent
-                    }
-                }
-                remainingLeaves -= 1
-                result.append(ShelfPersistedItem(id: item.id, kind: .file, title: keptTitle,
-                                                 path: keptPath, bookmark: item.bookmark,
-                                                 pinned: item.pinned))
-            case .text:
-                guard let text = item.text,
-                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                remainingLeaves -= 1
-                result.append(ShelfPersistedItem(id: item.id, kind: .text, title: item.title,
-                                                 text: String(text.prefix(maxTextLength)),
-                                                 pinned: item.pinned))
-            case .link:
-                guard let raw = item.url, let url = URL(string: raw),
-                      url.scheme != nil, !url.isFileURL else { continue }
-                remainingLeaves -= 1
-                result.append(ShelfPersistedItem(id: item.id, kind: .link, title: item.title, url: raw,
-                                                 pinned: item.pinned))
-            case .batch:
-                let children = sanitized(item.children ?? [], depth: depth + 1,
-                                         remainingLeaves: &remainingLeaves,
-                                         fileExists: fileExists, resolveBookmark: resolveBookmark)
-                if children.isEmpty { continue }
-                if children.count == 1 {
-                    // The survivor inherits the pile's pin, as it does live.
-                    var survivor = children[0]
-                    if item.pinned == true { survivor.pinned = true }
-                    result.append(survivor)
-                    continue
-                }
-                result.append(ShelfPersistedItem(id: item.id, kind: .batch, title: item.title,
-                                                 children: children, pinned: item.pinned))
-            }
+    private static func restoredPile(_ row: ShelfPersistedItem,
+                                     containing children: [ShelfPersistedItem]) -> ShelfPersistedItem? {
+        guard var first = children.first else { return nil }
+        if children.count > 1 {
+            return .init(id: row.id, kind: .batch, title: row.title, children: children, pinned: row.pinned)
         }
-        return result
+        if row.pinned == true { first.pinned = true }
+        return first
+    }
+
+    private static func restoredLeaf(_ row: ShelfPersistedItem, exists: (String) -> Bool,
+                                     lookup: (Data) -> String?) -> ShelfPersistedItem? {
+        // Rebuild from the fields for this kind only. Never retain children on a leaf.
+        var clean = ShelfPersistedItem(id: row.id, kind: row.kind, title: row.title, pinned: row.pinned)
+        switch row.kind {
+        case .batch: return nil
+        case .link:
+            guard let value = row.url, let link = URL(string: value), !link.isFileURL, link.scheme != nil else {
+                return nil
+            }
+            clean.url = value
+        case .text:
+            guard let value = row.text,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            clean.text = String(value.prefix(maxTextLength))
+        case .file:
+            guard let original = row.path, ShelfFileResolution.isAbsolutePath(original) else { return nil }
+            clean.path = original
+            clean.bookmark = row.bookmark
+            if exists(original) { return clean }
+            guard let moved = row.bookmark.flatMap(lookup), exists(moved) else { return nil }
+            // Keep the old record for retry if identity changed during the move.
+            guard row.restoredFile?.verifiedReference(to: URL(fileURLWithPath: moved)) != nil else { return clean }
+            return .init(id: row.id, kind: .file, title: (moved as NSString).lastPathComponent,
+                         path: moved, bookmark: row.bookmark, pinned: row.pinned)
+        }
+        return clean
     }
 }

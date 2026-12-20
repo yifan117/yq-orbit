@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Use shared file inspection and revalidate cleanup selections.
 
 import AppKit
 import Foundation
@@ -57,6 +58,7 @@ final class WhatsAppDownloadManager: ObservableObject {
     var automaticEligibleCount: Int {
         candidates.filter { $0.eligibleForAutomaticCleanup && !$0.excluded }.count
     }
+
     var totalBytes: Int64 { candidates.reduce(0) { $0 + $1.size } }
 
     var downloadsURL: URL? {
@@ -91,37 +93,7 @@ final class WhatsAppDownloadManager: ObservableObject {
             forKey: DefaultsKey.whatsAppDownloadsExclusions) ?? [])
 
         queue.async { [weak self] in
-            let result: Result<[Candidate], Error>
-            do {
-                let sourceURLs = try FileManager.default.contentsOfDirectory(
-                    at: root,
-                    includingPropertiesForKeys: Array(Self.resourceKeys),
-                    options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles])
-                var locations = sourceURLs.map { ($0, root, false, false) }
-                for path in WhatsAppDownloadOrganizer.managedDestinationPaths() {
-                    let url = URL(fileURLWithPath: path).standardizedFileURL
-                    if !WhatsAppDownloadSupport.isDirectChild(url, of: root) {
-                        // Organized files stay reviewable by hand but are
-                        // never trashed automatically: the person filed them
-                        // away to keep them, and the page only promises the
-                        // automation watches the top level of Downloads.
-                        locations.append((url, url.deletingLastPathComponent(), false, true))
-                    }
-                }
-                let now = Date()
-                let found = locations.compactMap { url, managedRoot, recursive, organized in
-                    Self.candidate(at: url, root: managedRoot,
-                                   allowsDescendants: recursive, organized: organized,
-                                   settings: settings, excluded: excluded, now: now)
-                }.sorted {
-                    if $0.downloadedAt != $1.downloadedAt { return $0.downloadedAt > $1.downloadedAt }
-                    return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                }
-                result = .success(found)
-            } catch {
-                result = .failure(error)
-            }
-
+            let result = Result { try Self.review(root: root, settings: settings, excluded: excluded) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.operationToken == token else { return }
                 switch result {
@@ -142,46 +114,57 @@ final class WhatsAppDownloadManager: ObservableObject {
         }
     }
 
+    private static func review(root: URL, settings: SettingsSnapshot, excluded: Set<String>) throws -> [Candidate] {
+        let direct = try WhatsAppDownloadSupport.contents(of: root)
+        // Filed downloads remain reviewable. Only the top level participates in automation.
+        let filed = WhatsAppDownloadOrganizer.managedDestinationPaths()
+            .map { URL(fileURLWithPath: $0).standardizedFileURL }
+            .filter { !WhatsAppDownloadSupport.isDirectChild($0, of: root) }
+        let now = Date()
+        var rows = direct.compactMap {
+            candidate(at: $0, root: root, settings: settings, excluded: excluded, now: now)
+        }
+        rows += filed.compactMap {
+            candidate(at: $0, root: $0.deletingLastPathComponent(), organized: true,
+                      settings: settings, excluded: excluded, now: now)
+        }
+        return rows.sorted { first, second in
+            if first.downloadedAt == second.downloadedAt {
+                return first.name.localizedCaseInsensitiveCompare(second.name) == .orderedAscending
+            }
+            return first.downloadedAt > second.downloadedAt
+        }
+    }
+
     func setInclude(_ include: Bool, for id: String) {
         guard let index = candidates.firstIndex(where: { $0.id == id }),
               !candidates[index].excluded else { return }
         candidates[index].include = include
     }
 
-    func selectRules() {
+    func selectRules() { select(\.eligibleForRules) }
+
+    func selectAutomaticRules() { select(\.eligibleForAutomaticCleanup) }
+
+    private func select(_ eligibility: KeyPath<Candidate, Bool>) {
         for index in candidates.indices {
-            candidates[index].include = candidates[index].eligibleForRules
-                && !candidates[index].excluded
+            let item = candidates[index]
+            candidates[index].include = !item.excluded && item[keyPath: eligibility]
         }
     }
 
-    func selectAutomaticRules() {
-        for index in candidates.indices {
-            candidates[index].include = candidates[index].eligibleForAutomaticCleanup
-                && !candidates[index].excluded
-        }
-    }
+    func exclude(_ id: String) { setExcluded(true, id: id) }
+    func removeExclusion(_ id: String) { setExcluded(false, id: id) }
 
-    func exclude(_ id: String) {
+    private func setExcluded(_ excluded: Bool, id: String) {
         guard let index = candidates.firstIndex(where: { $0.id == id }) else { return }
-        var exclusions = Set(UserDefaults.standard.stringArray(
-            forKey: DefaultsKey.whatsAppDownloadsExclusions) ?? [])
-        exclusions.insert(id)
-        UserDefaults.standard.set(Array(exclusions).sorted(),
-                                  forKey: DefaultsKey.whatsAppDownloadsExclusions)
-        candidates[index].excluded = true
-        candidates[index].include = false
-    }
-
-    func removeExclusion(_ id: String) {
-        guard let index = candidates.firstIndex(where: { $0.id == id }) else { return }
-        var exclusions = Set(UserDefaults.standard.stringArray(
-            forKey: DefaultsKey.whatsAppDownloadsExclusions) ?? [])
-        exclusions.remove(id)
-        UserDefaults.standard.set(Array(exclusions).sorted(),
-                                  forKey: DefaultsKey.whatsAppDownloadsExclusions)
-        candidates[index].excluded = false
-        candidates[index].include = candidates[index].eligibleForRules
+        let key = DefaultsKey.whatsAppDownloadsExclusions
+        let defaults = UserDefaults.standard
+        var saved = Set(defaults.stringArray(forKey: key) ?? [])
+        if excluded { saved.insert(id) } else { saved.remove(id) }
+        defaults.set(saved.sorted(), forKey: key)
+        candidates[index].excluded = excluded
+        candidates[index].include = !excluded && candidates[index].eligibleForRules
     }
 
     func reveal(_ id: String) {
@@ -198,41 +181,37 @@ final class WhatsAppDownloadManager: ObservableObject {
         let settings = Self.settingsSnapshot()
 
         queue.async { [weak self] in
-            var movedIDs = Set<String>()
-            var movedBytes: Int64 = 0
-            var failed = 0
-            let fm = FileManager.default
-
-            for original in chosen {
-                guard let current = Self.candidate(at: original.url, root: original.managedRoot,
-                                                   allowsDescendants: original.allowsDescendants,
-                                                   organized: original.organized,
-                                                   settings: settings,
-                                                   excluded: [], now: Date()),
-                      current.id == original.id else {
-                    failed += 1
-                    continue
-                }
-                if automatic && !current.eligibleForAutomaticCleanup { continue }
-                do {
-                    try fm.trashItem(at: current.url, resultingItemURL: nil)
-                    movedIDs.insert(current.id)
-                    movedBytes += current.size
-                } catch {
-                    failed += 1
-                }
-            }
-
+            let result = Self.clean(chosen, settings: settings, automatic: automatic)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.operationToken == token else { return }
-                self.candidates.removeAll { movedIDs.contains($0.id) }
-                self.recordCleanup(moved: movedIDs.count, bytes: movedBytes,
-                                   failed: failed, automatic: automatic)
-                self.phase = .done(moved: movedIDs.count, bytes: movedBytes, failed: failed)
+                self.candidates.removeAll { result.ids.contains($0.id) }
+                self.recordCleanup(moved: result.ids.count, bytes: result.bytes,
+                                   failed: result.failed, automatic: automatic)
+                self.phase = .done(moved: result.ids.count, bytes: result.bytes, failed: result.failed)
             }
         }
     }
 
+    private static func clean(_ items: [Candidate], settings: SettingsSnapshot, automatic: Bool)
+        -> (ids: Set<String>, bytes: Int64, failed: Int) {
+        var result = (ids: Set<String>(), bytes: Int64(0), failed: 0)
+        for item in items {
+            guard let verified = candidate(at: item.url, root: item.managedRoot,
+                                           allowsDescendants: item.allowsDescendants, organized: item.organized,
+                                           settings: settings, excluded: [], now: Date()),
+                  verified.id == item.id else {
+                result.failed += 1
+                continue
+            }
+            guard !automatic || verified.eligibleForAutomaticCleanup else { continue }
+            do {
+                try FileManager.default.trashItem(at: verified.url, resultingItemURL: nil)
+                result.ids.insert(verified.id)
+                result.bytes += verified.size
+            } catch { result.failed += 1 }
+        }
+        return result
+    }
     /// Records a successful scheduled pass that had nothing eligible. This is
     /// still useful proof that the automation is alive.
     func completeAutomaticWithoutCleaning() {
@@ -268,12 +247,6 @@ final class WhatsAppDownloadManager: ObservableObject {
             automaticStartDate: start > 0 ? Date(timeIntervalSince1970: start) : nil)
     }
 
-    private static let resourceKeys: Set<URLResourceKey> = [
-        .isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey, .isDirectoryKey,
-        .isPackageKey, .isHiddenKey, .fileSizeKey, .contentTypeKey,
-        .quarantinePropertiesKey, .addedToDirectoryDateKey, .creationDateKey,
-        .contentModificationDateKey,
-    ]
 
     private static func candidate(at url: URL,
                                   root: URL,
@@ -282,32 +255,10 @@ final class WhatsAppDownloadManager: ObservableObject {
                                   settings: SettingsSnapshot,
                                   excluded: Set<String>,
                                   now: Date) -> Candidate? {
-        let standardizedURL = url.standardizedFileURL
         let standardizedRoot = root.standardizedFileURL
-        let isInManagedLocation = allowsDescendants
-            ? WhatsAppDownloadSupport.isDescendant(standardizedURL, of: standardizedRoot)
-            : WhatsAppDownloadSupport.isDirectChild(standardizedURL, of: standardizedRoot)
-        guard isInManagedLocation,
-              !WhatsAppDownloadSupport.isIncompleteFile(extension: standardizedURL.pathExtension),
-              let values = try? standardizedURL.resourceValues(forKeys: resourceKeys),
-              values.isRegularFile == true,
-              values.isDirectory != true,
-              values.isPackage != true,
-              values.isSymbolicLink != true,
-              values.isAliasFile != true,
-              values.isHidden != true,
-              let quarantine = values.quarantineProperties,
-              WhatsAppDownloadSupport.isWhatsAppAgent(
-                quarantine["LSQuarantineAgentName"] as? String),
-              let downloadedAt = (quarantine["LSQuarantineTimeStamp"] as? Date)
-                ?? values.addedToDirectoryDate ?? values.creationDate,
-              let fingerprint = fingerprint(for: standardizedURL)
-        else { return nil }
-
-        let modifiedAt = values.contentModificationDate ?? downloadedAt
-        let category = WhatsAppDownloadSupport.category(
-            contentTypeIdentifier: values.contentType?.identifier,
-            extension: standardizedURL.pathExtension)
+        guard let file = WhatsAppDownloadSupport.download(at: url, in: standardizedRoot,
+                                                          recursive: allowsDescendants) else { return nil }
+        let (category, downloadedAt, modifiedAt) = (file.category, file.downloadedAt, file.modifiedAt)
         let rules = WhatsAppDownloadSupport.isEligibleForRules(
             category: category, downloadedAt: downloadedAt, modifiedAt: modifiedAt,
             now: now, retentionDays: settings.retentionDays,
@@ -318,9 +269,8 @@ final class WhatsAppDownloadManager: ObservableObject {
             enabledCategories: settings.categories,
             includeExisting: settings.includeExisting,
             automaticStartDate: settings.automaticStartDate)
-        let isExcluded = excluded.contains(fingerprint)
-        return Candidate(id: fingerprint, url: standardizedURL,
-                         size: Int64(values.fileSize ?? 0),
+        let isExcluded = excluded.contains(file.fingerprint)
+        return Candidate(id: file.fingerprint, url: file.url, size: file.size,
                          downloadedAt: downloadedAt, modifiedAt: modifiedAt,
                          category: category, managedRoot: standardizedRoot,
                          allowsDescendants: allowsDescendants, organized: organized,
@@ -329,10 +279,4 @@ final class WhatsAppDownloadManager: ObservableObject {
                          excluded: isExcluded, include: rules && !isExcluded)
     }
 
-    private static func fingerprint(for url: URL) -> String? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let device = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
-              let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value else { return nil }
-        return "\(device):\(inode)"
-    }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Collect promise receipts by receiver and consume duplicate names in delivery order.
 
 import AppKit
 
@@ -50,47 +51,46 @@ final class ShelfFilePromiseTransfer {
     @discardableResult
     func receive(_ receivers: [NSFilePromiseReceiver], promisedItems: [NSPasteboardItem] = [],
                  imageName: String = "Image", inlineBudget: DispatchTimeInterval = .milliseconds(40)) -> Bool {
-        var expected = 0
-        var names: [[String]] = []
         let deadline = DispatchTime.now() + inlineBudget
-        var remainingBytes = 32 * 1024 * 1024
-        for (index, receiver) in receivers.enumerated() {
-            // Keep the same receiver index and cancellation path as a native
-            // result. Without a one-to-one match we cannot skip any promise.
-            if promisedItems.count == receivers.count,
-               let image = Self.inlineImage(promisedItems[index], receiver: receiver, fallback: imageName,
-                                            limit: remainingBytes, deadline: deadline) {
-                names.append([image.name])
-                expected += 1
-                remainingBytes -= image.data.count
+        var budget = 32 * 1024 * 1024
+        let paired = receivers.count == promisedItems.count
+        let manifest = receivers.indices.map { index -> [String] in
+            let receiver = receivers[index]
+            if paired, let image = Self.inlineImage(promisedItems[index], receiver: receiver,
+                                                    fallback: imageName, limit: budget, deadline: deadline) {
+                budget -= image.data.count
                 queue.addOperation { [self] in
-                    let url = isActive ? ShelfPersistenceSupport.writeGeneratedFile(
+                    let stored = isActive ? ShelfPersistenceSupport.writeGeneratedFile(
                         image.data, named: image.name, in: storeDirectory) : nil
-                    record(url, receiver: index, failed: url == nil)
+                    record(stored, receiver: index)
                 }
-                continue
+                return [image.name]
             }
-            receiver.receivePromisedFiles(atDestination: incomingDirectory,
-                                          options: [:], operationQueue: queue) { [self] url, error in
-                var copy: URL?
-                if error == nil, isActive {
-                    copy = try? copyReceivedFile(url)
-                }
-                record(copy, receiver: index, failed: error != nil || copy == nil)
-            }
-            // AppKit supplies the actual names after calling in the promise.
-            // A failed request can have no names, but still reports its error.
-            let receivedNames = receiver.fileNames
-            names.append(receivedNames)
-            expected += max(1, receivedNames.count)
+            return request(receiver, index: index)
         }
-        if expected > maximumFiles { cancel() }
-        lock.lock()
-        expectedCount = expected
-        expectedNames = names
-        lock.unlock()
+        // Even a nameless receiver owes a callback. Receipts may already
+        // have arrived, so publish the complete manifest in one step.
+        let total = manifest.reduce(0) { $0 + max($1.count, 1) }
+        let accepted = total <= maximumFiles
+        if !accepted { cancel() }
+        lock.withLock {
+            expectedNames = manifest
+            expectedCount = total
+        }
         finishIfReady()
-        return expected <= maximumFiles
+        return accepted
+    }
+
+    private func request(_ receiver: NSFilePromiseReceiver, index: Int) -> [String] {
+        receiver.receivePromisedFiles(atDestination: incomingDirectory, options: [:],
+                                      operationQueue: queue) { [self] url, error in
+            guard error == nil, isActive else {
+                record(nil, receiver: index)
+                return
+            }
+            record(try? copyReceivedFile(url), receiver: index)
+        }
+        return receiver.fileNames
     }
 
     // AppKit needs the fallback request before the drop callback returns.
@@ -108,129 +108,146 @@ final class ShelfFilePromiseTransfer {
         var result: (Data, String)?
         let read = DispatchWorkItem {
             defer { available.signal() }
-            guard DispatchTime.now() < deadline,
-                  let declared = item.data(forType: .init("com.apple.pasteboard.promised-file-content-type")),
-                  declared.count <= 1024,
-                  declared.elementsEqual(type.utf8) || (declared.starts(with: "bplist00".utf8)
-                    && (try? PropertyListSerialization.propertyList(from: declared, format: nil)) as? String == type),
-                  DispatchTime.now() < deadline,
-                  let data = item.data(forType: .init(type)), data.count <= limit,
-                  DispatchTime.now() < deadline,
-                  ShelfPasteboardSupport.matchesInlineImage(data, type: type),
-                  DispatchTime.now() < deadline else { return }
-            let source = item.string(forType: .URL).flatMap { $0.utf8.count <= 8192 ? URL(string: $0) : nil }
-            if let name = ShelfPasteboardSupport.inlineImageFileName(sourceURL: source, type: type, fallbackBase: fallback) {
-                result = (data, name)
-            }
+            result = readImage(item, type: type, fallback: fallback, limit: limit, deadline: deadline)
         }
         DispatchQueue.global(qos: .userInitiated).async(execute: read)
-        guard read.wait(timeout: deadline) == .success else { return nil }
-        return result
+        return read.wait(timeout: deadline) == .success ? result : nil
+    }
+
+    private static func declares(_ type: String, metadata: Data) -> Bool {
+        if metadata.count > 1024 { return false }
+        if metadata.elementsEqual(type.utf8) { return true }
+        guard metadata.starts(with: "bplist00".utf8),
+              let decoded = try? PropertyListSerialization.propertyList(from: metadata, format: nil) else { return false }
+        return decoded as? String == type
+    }
+
+    private static func readImage(_ item: NSPasteboardItem, type: String, fallback: String,
+                                  limit: Int, deadline: DispatchTime) -> (Data, String)? {
+        func bytes(_ identifier: String) -> Data? {
+            DispatchTime.now() < deadline ? item.data(forType: .init(identifier)) : nil
+        }
+        guard let declaration = bytes("com.apple.pasteboard.promised-file-content-type"),
+              declares(type, metadata: declaration), let image = bytes(type), image.count <= limit else { return nil }
+        guard DispatchTime.now() < deadline, ShelfPasteboardSupport.matchesInlineImage(image, type: type),
+              DispatchTime.now() < deadline else { return nil }
+        var source: URL?
+        if let raw = item.string(forType: .URL), raw.utf8.count <= 8192 { source = URL(string: raw) }
+        return ShelfPasteboardSupport.inlineImageFileName(sourceURL: source, type: type, fallbackBase: fallback)
+            .map { (image, $0) }
     }
 
     func cancel() {
-        lock.lock()
-        cancelled = true
-        let abandoned = copies.map(\.url)
-        copies.removeAll()
-        lock.unlock()
+        let pending = lock.withLock {
+            cancelled = true
+            defer { copies.removeAll() }
+            return copies
+        }
         queue.addOperation { [storeDirectory] in
-            Self.discard(abandoned, in: storeDirectory)
+            Self.discard(pending.map(\.url), in: storeDirectory)
         }
     }
 
     private var isActive: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return !cancelled && !finished
+        lock.withLock { !cancelled && !finished }
     }
 
-    private func record(_ url: URL?, receiver: Int, failed: Bool) {
-        lock.lock()
-        receivedCount += 1
-        let discard = cancelled || finished
-        if let url, !discard { copies.append((receiver, url)) }
-        self.failed = self.failed || failed
-        lock.unlock()
-        if let url, discard { Self.discard([url], in: storeDirectory) }
+    private func record(_ url: URL?, receiver: Int) {
+        let surplus: URL? = lock.withLock {
+            receivedCount += 1
+            guard let url else {
+                failed = true
+                return nil
+            }
+            guard !cancelled && !finished else { return url }
+            copies.append((receiver, url))
+            return nil
+        }
+        if let surplus { Self.discard([surplus], in: storeDirectory) }
         finishIfReady()
     }
 
+    // Per-name queues avoid scanning the manifest once for every receipt.
+    // Unadvertised names retain arrival order behind all advertised files.
+    private static func ordered(_ receipts: [(receiver: Int, url: URL)],
+                                manifest: [[String]], failed: Bool) -> Result {
+        let groups = Dictionary(grouping: receipts, by: \.receiver)
+        var urls: [URL] = []
+        var indices: [Int] = []
+        for (index, names) in manifest.enumerated() {
+            guard let group = groups[index] else { continue }
+            var slots: [String: [Int]] = [:]
+            for slot in names.indices.reversed() { slots[names[slot], default: []].append(slot) }
+            var matched = [URL?](repeating: nil, count: names.count)
+            var extra: [URL] = []
+            for receipt in group {
+                if let slot = slots[receipt.url.lastPathComponent]?.popLast() {
+                    matched[slot] = receipt.url
+                } else {
+                    extra.append(receipt.url)
+                }
+            }
+            urls.append(contentsOf: matched.compactMap { $0 })
+            urls.append(contentsOf: extra)
+            indices.append(contentsOf: repeatElement(index, count: group.count))
+        }
+        return Result(urls: urls, receiverIndices: indices, failed: failed)
+    }
+
     private func finishIfReady() {
-        lock.lock()
-        guard !finished, let expectedCount, receivedCount >= expectedCount else {
-            lock.unlock()
-            return
+        let batch = lock.withLock { () -> ([(receiver: Int, url: URL)], [[String]], Bool, Bool)? in
+            guard let expectedCount, receivedCount >= expectedCount, !finished else { return nil }
+            finished = true
+            defer { copies.removeAll() }
+            return (copies, expectedNames, failed, cancelled)
         }
-        finished = true
-        let shouldDeliver = !cancelled
-        var used = [Int: Set<Int>]()
-        var ordered: [(receiver: Int, order: Int, url: URL)] = []
-        for (offset, copy) in copies.enumerated() {
-            let names = expectedNames[copy.receiver]
-            let index = names.indices.first {
-                names[$0] == copy.url.lastPathComponent && !(used[copy.receiver]?.contains($0) ?? false)
-            }
-            var order = names.count + offset
-            if let index {
-                used[copy.receiver, default: []].insert(index)
-                order = index
-            }
-            ordered.append((copy.receiver, order, copy.url))
-        }
-        ordered.sort {
-            $0.receiver == $1.receiver ? $0.order < $1.order : $0.receiver < $1.receiver
-        }
-        let urls = ordered.map(\.url)
-        copies.removeAll()
-        let result = Result(urls: urls, receiverIndices: ordered.map(\.receiver), failed: failed)
-        lock.unlock()
-        // Callbacks already in this queue finish before its cleanup operation.
+        guard let (receipts, manifest, hadError, abandoned) = batch else { return }
         queue.addOperation { [incomingDirectory] in
             try? FileManager.default.removeItem(at: incomingDirectory)
         }
-        if shouldDeliver {
-            DispatchQueue.main.async { [self] in
-                lock.lock()
-                let abandoned = cancelled
-                lock.unlock()
-                if abandoned {
-                    Self.discard(result.urls, in: storeDirectory)
-                } else {
-                    completion(result)
-                }
+        guard !abandoned else {
+            Self.discard(receipts.map(\.url), in: storeDirectory)
+            return
+        }
+        let result = Self.ordered(receipts, manifest: manifest, failed: hadError)
+        DispatchQueue.main.async { [self] in
+            if lock.withLock({ cancelled }) {
+                Self.discard(result.urls, in: storeDirectory)
+            } else {
+                completion(result)
             }
-        } else {
-            Self.discard(urls, in: storeDirectory)
         }
     }
 
     private func copyReceivedFile(_ url: URL) throws -> URL {
-        guard ShelfFileResolution.isLocalFile(url) else { throw CocoaError(.fileReadInvalidFileName) }
-        let manager = FileManager.default
-        let source = url.standardizedFileURL
-        let incoming = incomingDirectory.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolved = source.resolvingSymlinksInPath().path
-        guard resolved.hasPrefix(incoming + "/"),
-              source.lastPathComponent != ".", source.lastPathComponent != "..",
-              !source.lastPathComponent.isEmpty,
-              try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-            throw CocoaError(.fileReadInvalidFileName)
+        let source = try incomingFile(url)
+        let parent = storeDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        guard PrivateFileStore.createDirectory(at: parent) else { throw CocoaError(.fileWriteNoPermission) }
+        // Until the copy commits, the private directory belongs to this call.
+        var copied = false
+        defer {
+            if !copied { try? FileManager.default.removeItem(at: parent) }
         }
-        // An owner-only parent preserves original names and separates equal
-        // names from different promises, including callbacks in the same drop.
-        let directory = storeDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        guard PrivateFileStore.createDirectory(at: directory) else {
-            throw CocoaError(.fileWriteNoPermission)
+        let file = parent.appendingPathComponent(source.lastPathComponent)
+        try FileManager.default.copyItem(at: source, to: file)
+        copied = true
+        return file
+    }
+
+    private func incomingFile(_ url: URL) throws -> URL {
+        let invalid = CocoaError(.fileReadInvalidFileName)
+        guard ShelfFileResolution.isLocalFile(url) else { throw invalid }
+        let file = url.standardizedFileURL
+        let root = incomingDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let path = file.resolvingSymlinksInPath().path
+        guard path.hasPrefix(root.path + "/") else { throw invalid }
+        switch file.lastPathComponent {
+        case "", ".", "..": throw invalid
+        default: break
         }
-        let destination = directory.appendingPathComponent(source.lastPathComponent)
-        do {
-            try manager.copyItem(at: source, to: destination)
-            return destination
-        } catch {
-            try? manager.removeItem(at: directory)
-            throw error
-        }
+        let metadata = try file.resourceValues(forKeys: [.isSymbolicLinkKey])
+        if metadata.isSymbolicLink == true { throw invalid }
+        return file
     }
 
     /// Only removes the private, UUID-named parent we created for this file.

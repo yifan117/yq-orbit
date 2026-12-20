@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Share ordered tile traversal and path updates and separate promise admission from delivery.
 
 import AppKit
 import Carbon.HIToolbox
@@ -90,32 +91,45 @@ final class ShelfService: ObservableObject {
             return []
         }
 
+        /// Preorder preserves the visible order even when a pile and its first
+        /// child share an ID. Only the display walk skips collapsed children.
+        struct Walk: Sequence, IteratorProtocol {
+            private var pending: [Item]
+            private let expanded: Set<UUID>?
+
+            init(_ roots: [Item], expanded: Set<UUID>? = nil) {
+                self.pending = Array(roots.reversed())
+                self.expanded = expanded
+            }
+
+            mutating func next() -> Item? {
+                guard let row = pending.popLast() else { return nil }
+                if case let .batch(children) = row.payload, expanded?.contains(row.id) != false {
+                    pending.append(contentsOf: children.reversed())
+                }
+                return row
+            }
+        }
+
         var leafCount: Int {
-            switch payload {
-            case .file, .text, .link: return 1
-            case let .batch(items): return items.reduce(0) { $0 + $1.leafCount }
-            }
+            Walk([self]).reduce(0) { $0 + ($1.isBatch ? 0 : 1) }
         }
 
-        /// This item flattened into the kinds ShelfTooltipSupport's pile
-        /// breakdown needs, recursing the same way leafCount does so a pile
-        /// containing another pile still counts every real leaf.
         var tooltipLeafKinds: [ShelfTooltipLeafKind] {
-            switch payload {
-            case .file: return [isImage ? .image : .file]
-            case .text: return [.note]
-            case .link: return [.link]
-            case let .batch(items): return items.flatMap { $0.tooltipLeafKinds }
+            Walk([self]).compactMap { row in
+                switch row.payload {
+                case .batch: return nil
+                case .text: return .note
+                case .file: return row.isImage ? .image : .file
+                case .link: return .link
+                }
             }
         }
 
-        /// Whether this item, or anything nested in it, is a file. Recurses
-        /// the way leafCount does but stops at the first one it finds.
         var holdsFile: Bool {
-            switch payload {
-            case .file: return true
-            case .text, .link: return false
-            case let .batch(items): return items.contains(where: \.holdsFile)
+            Walk([self]).contains { row in
+                if case .file = row.payload { return true }
+                return false
             }
         }
     }
@@ -725,7 +739,6 @@ final class ShelfService: ObservableObject {
     /// A user can stop moving immediately after entering the pill, so relying
     /// on another dragged event would leave the 150 ms dwell unfinished.
     private func updateDockedProximity(at now: TimeInterval) -> Bool {
-        var changed = false
         let mouse = NSEvent.mouseLocation
         let anchor = Self.statusItemFrameProvider?()
         let screen = anchor.flatMap { rect in
@@ -741,26 +754,18 @@ final class ShelfService: ObservableObject {
             anchorFrame: dockedPlacement == .menuBar ? anchor : nil,
             screenFrame: screen)
 
-        if dockedProximate {
-            if !near {
-                dockedProximate = false
-                dockDwellStart = nil
-                changed = true
-            }
-        } else {
-            if near {
-                if dockDwellStart == nil {
-                    dockDwellStart = now
-                }
-                if let start = dockDwellStart, ShelfDockDragSupport.hasDwelled(since: start, now: now) {
-                    dockedProximate = true
-                    changed = true
-                }
-            } else {
-                dockDwellStart = nil
-            }
+        if !near {
+            let changed = dockedProximate
+            if changed { dockedProximate = false }
+            dockDwellStart = nil
+            return changed
         }
-        return changed
+        guard !dockedProximate else { return false }
+        let start = dockDwellStart ?? now
+        if dockDwellStart == nil { dockDwellStart = start }
+        guard ShelfDockDragSupport.hasDwelled(since: start, now: now) else { return false }
+        dockedProximate = true
+        return true
     }
 
     /// The drag ended. Drop the drag state; if a drop landed the shelf now has
@@ -824,37 +829,25 @@ final class ShelfService: ObservableObject {
     /// event or watchdog tick instead of considering a new trigger, since by then
     /// `isVisible` is already true and would otherwise block the check.
     private func handleDragForEdge(at now: TimeInterval) {
-        guard edgeFeatureOn, automaticOpenAllowed, !isInternalDragActive, isContentDragActive()
-        else { return }
-        let mouse = NSEvent.mouseLocation
-        if let edgePeekMatch {
-            // The panel's own on-screen strip sits well within retreatDistance
-            // of the edge by construction (its width is a fraction of the
-            // panel's full width, which is itself far smaller than
-            // retreatDistance), so `stillNear` alone already covers hovering
-            // over the visible panel; no separate frame check is needed.
-            guard !ShelfEdgeDragSupport.stillNear(edgePeekMatch, point: mouse,
-                                                  distance: ShelfEdgeDragSupport.retreatDistance)
-            else { return }
-            retractEdgePeek()
+        guard edgeFeatureOn && automaticOpenAllowed && !isInternalDragActive && isContentDragActive() else { return }
+        let location = NSEvent.mouseLocation
+        if let active = edgePeekMatch {
+            if !ShelfEdgeDragSupport.stillNear(active, point: location, distance: ShelfEdgeDragSupport.retreatDistance) {
+                retractEdgePeek()
+            }
             return
         }
-        guard !isVisible else { return }
-        let screens = NSScreen.screens.map { ShelfEdgeScreen(frame: $0.frame, visibleFrame: $0.visibleFrame) }
-        guard let matched = ShelfEdgeDragSupport.match(at: mouse, screens: screens,
-                                                       distance: ShelfEdgeDragSupport.triggerDistance)
-        else {
-            edgeDwellMatch = nil
-            edgeDwellStart = nil
-            return
+        if isVisible { return }
+        let displays = NSScreen.screens.map { ShelfEdgeScreen(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let hit = ShelfEdgeDragSupport.match(at: location, screens: displays,
+                                             distance: ShelfEdgeDragSupport.triggerDistance)
+        if hit == nil || hit != edgeDwellMatch {
+            edgeDwellMatch = hit
+            edgeDwellStart = hit == nil ? nil : now
         }
-        if edgeDwellMatch != matched {
-            edgeDwellMatch = matched
-            edgeDwellStart = now
+        if let hit, let since = edgeDwellStart, ShelfEdgeDragSupport.hasDwelled(since: since, now: now) {
+            summonEdgePeek(hit, mouse: location)
         }
-        guard let edgeDwellStart, ShelfEdgeDragSupport.hasDwelled(since: edgeDwellStart, now: now)
-        else { return }
-        summonEdgePeek(matched, mouse: mouse)
     }
 
     /// Opens the classic panel peeking in from a screen edge, mostly off
@@ -1298,27 +1291,20 @@ final class ShelfService: ObservableObject {
     /// their bookmark found.
     private static func applying(_ resolution: ShelfFileResolution.Result,
                                  to items: [Item]) -> (living: [Item], healed: [Item]) {
-        var living: [Item] = []
-        var healedItems: [Item] = []
-        for item in items {
-            guard case .file = item.payload else {
-                living.append(item)
-                continue
-            }
-            guard let file = resolution.file(for: item.id) else { continue }
-            guard file.healed else {
-                living.append(item)
-                continue
-            }
-            let healed = Item(id: item.id, payload: .file(file.url),
-                              title: file.url.lastPathComponent,
-                              icon: item.icon, isImage: item.isImage,
-                              hasContentThumbnail: item.hasContentThumbnail,
-                              bookmark: file.bookmark ?? item.bookmark)
-            living.append(healed)
-            healedItems.append(healed)
+        let resolved = Dictionary(resolution.living.map { ($0.id, $0) },
+                                  uniquingKeysWith: { first, _ in first })
+        var updates: [Item] = []
+        let survivors = items.compactMap { row -> Item? in
+            guard case .file = row.payload else { return row }
+            guard let match = resolved[row.id] else { return nil }
+            if !match.healed { return row }
+            let updated = Item(id: row.id, payload: .file(match.url), title: match.url.lastPathComponent,
+                               icon: row.icon, isImage: row.isImage, hasContentThumbnail: row.hasContentThumbnail,
+                               bookmark: match.bookmark ?? row.bookmark)
+            updates.append(updated)
+            return updated
         }
-        return (living, healedItems)
+        return (survivors, updates)
     }
 
     /// Resolves a shelf bookmark without ever mounting drives or showing UI;
@@ -1330,34 +1316,34 @@ final class ShelfService: ObservableObject {
     /// Swaps an item in place wherever it lives, top level or inside a
     /// batch, keeping order, selection and expansion untouched.
     private func replaceItem(_ replacement: Item) {
-        func replace(in items: inout [Item]) -> Bool {
-            for index in items.indices {
-                if items[index].id == replacement.id {
-                    items[index] = replacement
-                    return true
-                }
-                if case let .batch(children) = items[index].payload {
-                    var mutable = children
-                    if replace(in: &mutable) {
-                        // Re-derives the pile's face from its children the way
-                        // batchItem does, so a pile whose first child just
-                        // patched in a thumbnail shows it too instead of
-                        // keeping the icon from when the batch was built.
-                        // Title is intentionally left untouched here.
-                        let face = Self.batchFace(of: mutable)
-                        items[index] = Item(id: items[index].id, payload: .batch(mutable),
-                                            title: items[index].title,
-                                            icon: face.icon ?? symbol("doc.on.doc"),
-                                            isImage: items[index].isImage,
-                                            hasContentThumbnail: face.hasContentThumbnail)
-                        return true
-                    }
-                }
-            }
-            return false
+        let result = rewriting(replacement.id, in: items, change: { _ in replacement }) { pile, children in
+            let face = Self.batchFace(of: children)
+            return Item(id: pile.id, payload: .batch(children), title: pile.title,
+                        icon: face.icon ?? symbol("doc.on.doc"), isImage: pile.isImage,
+                        hasContentThumbnail: face.hasContentThumbnail)
         }
-        var current = items
-        if replace(in: &current) { items = current }
+        if let result { items = result }
+    }
+
+    /// Return a new path to the first match. A thumbnail patch preserves
+    /// ancestor titles while a merge recalculates them from the new sizes.
+    private func rewriting(_ id: UUID, in rows: [Item], change: (Item) -> Item,
+                           rebuild: (Item, [Item]) -> Item) -> [Item]? {
+        for (index, row) in rows.enumerated() {
+            let updated: Item
+            if row.id == id {
+                updated = change(row)
+            } else if case let .batch(nested) = row.payload,
+                      let children = rewriting(id, in: nested, change: change, rebuild: rebuild) {
+                updated = rebuild(row, children)
+            } else {
+                continue
+            }
+            var copy = rows
+            copy[index] = updated
+            return copy
+        }
+        return nil
     }
 
     /// The action resolutions currently in flight, one per request. A request
@@ -1429,40 +1415,43 @@ final class ShelfService: ObservableObject {
     /// Keep that tile and its window until the menu returns, then apply any heal.
     func resolveTileMenu(startingAt item: Item, from origin: ShelfActionOrigin, event: NSEvent,
                          present: @escaping (ShelfMenuFiles, [ShelfMenuApplication], NSEvent) -> Void) {
-        let leaves = dragItems(for: selection.contains(item.id) ? selectedItems() : [item])
-        let key = ShelfActionRequest(presentation: .contextMenu, leaves: Self.actionLeaves(leaves),
-                                     origin: origin, selection: selection)
-        guard let ticket = menuRequests.begin(event, for: key) else { return }
-        let isCurrent = { [weak self, id = item.id] in
-            // Switching from A to B leaves A as the sole target of a click
-            // on an unselected tile until SwiftUI replaces the old view.
-            guard let self, origin.isCurrent, self.selection == key.selection else { return false }
-            return Self.actionLeaves(self.dragItemsForTile(id)) == key.leaves
-        }
+        let targets = selection.contains(item.id) ? selectedItems() : [item]
+        let leaves = dragItems(for: targets)
+        let request = ShelfActionRequest(presentation: .contextMenu, leaves: Self.actionLeaves(leaves),
+                                         origin: origin, selection: selection)
+        guard let token = menuRequests.begin(event, for: request) else { return }
         menuResolution?.cancel()
         menuApplications?.cancel()
-        menuResolution = ShelfFileResolution.resolve(Self.resolutionCandidates(leaves), on: Self.fileResolutionQueue,
-                                                     bindMenuFiles: true) {
-            [weak self] result in
-            let files = ShelfMenuFiles(result, isCurrent: isCurrent)
-            DispatchQueue.main.async {
-                guard let self, self.menuRequests.owns(ticket) else { return }
-                self.menuResolution = nil
-                guard isCurrent(), !result.cancelled else {
-                    _ = self.menuRequests.finish(ticket)
-                    return
-                }
-                self.menuApplications = ShelfMenuSupport.prepare(for: files.urls, on: Self.menuPreparationQueue) {
-                    [weak self] applications in
-                    DispatchQueue.main.async {
-                        guard let self, let event = self.menuRequests.finish(ticket) else { return }
-                        self.menuApplications = nil
-                        guard isCurrent() else { return }
-                        present(files, applications, event)
-                        if isCurrent() { self.applyHealedFiles(result, to: leaves) }
-                    }
-                }
+
+        // A reused tile can change its payload between either background
+        // lookup and presentation. Check both selection and leaf identities.
+        let valid = { [weak self, id = item.id] in
+            guard let self, origin.isCurrent, request.selection == self.selection else { return false }
+            return request.leaves == Self.actionLeaves(self.dragItemsForTile(id))
+        }
+        let show = { [weak self] (files: ShelfMenuFiles, apps: [ShelfMenuApplication],
+                                  resolution: ShelfFileResolution.Result) in
+            guard let self, let click = self.menuRequests.finish(token) else { return }
+            self.menuApplications = nil
+            guard valid() else { return }
+            present(files, apps, click)
+            if valid() { self.applyHealedFiles(resolution, to: leaves) }
+        }
+        let prepare = { [weak self] (result: ShelfFileResolution.Result, files: ShelfMenuFiles) in
+            guard let self, self.menuRequests.owns(token) else { return }
+            self.menuResolution = nil
+            guard valid(), !result.cancelled else {
+                _ = self.menuRequests.finish(token)
+                return
             }
+            self.menuApplications = ShelfMenuSupport.prepare(for: files.urls, on: Self.menuPreparationQueue) { apps in
+                DispatchQueue.main.async { show(files, apps, result) }
+            }
+        }
+        let inputs = Self.resolutionCandidates(leaves)
+        menuResolution = ShelfFileResolution.resolve(inputs, on: Self.fileResolutionQueue, bindMenuFiles: true) { result in
+            let files = ShelfMenuFiles(result, isCurrent: valid)
+            DispatchQueue.main.async { prepare(result, files) }
         }
     }
 
@@ -1740,78 +1729,77 @@ final class ShelfService: ObservableObject {
                                           additions companions: DropCompanions,
                                           mergeInto targetID: UUID?) -> Bool {
         let additions = companions.items
-        let positions = companions.positions
-        let promisePositions = companions.promises.map(\.position)
-        // Each receiver promises at least one file. Some legacy receivers
-        // promise more, so the actual count is checked again before adding.
-        let available = ShelfPersistenceSupport.maxLeaves - itemCount - additions.reduce(0) { $0 + $1.leafCount }
-        guard !receivers.isEmpty, receivers.count <= available,
-              targetID.map({ item(withID: $0) != nil }) ?? true else {
+        let reserved = additions.reduce(0) { $0 + $1.leafCount }
+        let capacity = ShelfPersistenceSupport.maxLeaves - itemCount - reserved
+        let id = UUID()
+        func decline() -> Bool {
             discardOwnedPayloads(in: additions)
             return false
         }
+        guard !receivers.isEmpty, receivers.count <= capacity else { return decline() }
+        if let targetID, item(withID: targetID) == nil { return decline() }
+
         let store = Self.storeDirectory ?? tempDir
-        let id = UUID()
-        guard let transfer = ShelfFilePromiseTransfer(temporaryDirectory: tempDir,
-                                                      storeDirectory: store, maximumFiles: available,
-                                                      completion: { [weak self] result in
-            guard let self, self.promiseTransfers.removeValue(forKey: id) != nil else {
+        let positions = companions.positions
+        let promises = companions.promises.map(\.position)
+        let finish: (ShelfFilePromiseTransfer.Result) -> Void = { [weak self] result in
+            guard let self, let pending = self.promiseTransfers.removeValue(forKey: id) else {
                 ShelfFilePromiseTransfer.discard(result.urls, in: store)
                 return
             }
-            guard AppFeature.shelf.isAvailable,
-                  UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled) else {
-                ShelfFilePromiseTransfer.discard(result.urls, in: store)
-                self.discardOwnedPayloads(in: additions)
-                return
-            }
-            if let targetID, self.item(withID: targetID) == nil {
-                ShelfFilePromiseTransfer.discard(result.urls, in: store)
-                self.discardOwnedPayloads(in: additions)
-                return
-            }
-            guard ShelfPersistenceSupport.canAdd(existingLeaves: self.itemCount,
-                newLeaves: result.urls.count + additions.reduce(0) { $0 + $1.leafCount })
-                || (result.urls.isEmpty && additions.isEmpty) else {
-                ShelfFilePromiseTransfer.discard(result.urls, in: store)
-                self.discardOwnedPayloads(in: additions)
-                let strings = ShelfPromiseDeliveryStrings.localized(L10n.shared.language)
-                self.reportPromiseDeliveryProblem(title: strings.fullTitle, body: strings.fullBody)
-                return
-            }
-            let combined = additions + result.urls.map { self.fileItem(for: .init(shelving: $0), deferImageThumbnail: true) }
-            let receivedItems = ShelfPasteboardSupport.mergedItemIndices(
-                companionPositions: positions, receiverIndices: result.receiverIndices,
-                promisePositions: promisePositions).map { combined[$0] }
-            let added: Bool
-            if receivedItems.isEmpty {
-                added = true
-            } else if let targetID {
-                added = self.mergeExternalItems(receivedItems, into: targetID)
-            } else {
-                added = self.append(receivedItems.count == 1 ? receivedItems[0] : self.batchItem(children: receivedItems))
-            }
-            if !added { ShelfFilePromiseTransfer.discard(result.urls, in: store) }
-            let strings = ShelfPromiseDeliveryStrings.localized(L10n.shared.language)
-            if !added {
-                self.reportPromiseDeliveryProblem(title: strings.fullTitle, body: strings.fullBody)
-            } else if result.failed {
-                self.reportPromiseDeliveryProblem(title: strings.failedTitle, body: strings.failedBody)
-            }
-        }) else {
+            self.deliver(result, in: store, into: pending.target, alongside: pending.additions,
+                         reserved: reserved, positions: positions, promises: promises)
+        }
+        guard let transfer = ShelfFilePromiseTransfer(temporaryDirectory: tempDir, storeDirectory: store,
+                                                      maximumFiles: capacity, completion: finish) else {
             discardOwnedPayloads(in: additions)
-            let strings = ShelfPromiseDeliveryStrings.localized(L10n.shared.language)
-            reportPromiseDeliveryProblem(title: strings.failedTitle, body: strings.failedBody)
+            reportTransferError(full: false)
             return false
         }
         promiseTransfers[id] = (targetID, transfer, additions)
-        guard transfer.receive(receivers, promisedItems: companions.promises.map(\.item),
-                               imageName: L10n.shared.s.shelfItemImage) else {
-            promiseTransfers.removeValue(forKey: id)
+        let accepted = transfer.receive(receivers, promisedItems: companions.promises.map(\.item),
+                                        imageName: L10n.shared.s.shelfItemImage)
+        if accepted { return true }
+        promiseTransfers.removeValue(forKey: id)
+        return decline()
+    }
+
+    private func reportTransferError(full: Bool) {
+        let strings = ShelfPromiseDeliveryStrings.localized(L10n.shared.language)
+        reportPromiseDeliveryProblem(title: full ? strings.fullTitle : strings.failedTitle,
+                                     body: full ? strings.fullBody : strings.failedBody)
+    }
+
+    private func deliver(_ result: ShelfFilePromiseTransfer.Result, in store: URL, into target: UUID?,
+                         alongside additions: [Item], reserved: Int, positions: [Int], promises: [Int]) {
+        // Capacity and the destination may have changed while the provider wrote.
+        func reject() {
+            ShelfFilePromiseTransfer.discard(result.urls, in: store)
             discardOwnedPayloads(in: additions)
-            return false
         }
-        return true
+        guard AppFeature.shelf.isAvailable, UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled),
+              target.map({ item(withID: $0) != nil }) ?? true else { return reject() }
+        let count = reserved + result.urls.count
+        guard ShelfPersistenceSupport.canAdd(existingLeaves: itemCount, newLeaves: count)
+                || (additions.isEmpty && result.urls.isEmpty) else {
+            reject()
+            return reportTransferError(full: true)
+        }
+        let order = ShelfPasteboardSupport.mergedItemIndices(companionPositions: positions,
+                                                              receiverIndices: result.receiverIndices,
+                                                              promisePositions: promises)
+        let combined = additions + result.urls.map { fileItem(for: .init(shelving: $0), deferImageThumbnail: true) }
+        let rows = order.map { combined[$0] }
+        if let first = rows.first {
+            let accepted = target.map { mergeExternalItems(rows, into: $0) }
+                ?? append(rows.count == 1 ? first : batchItem(children: rows))
+            guard accepted else {
+                // Both insertion paths already discarded any unused companions.
+                ShelfFilePromiseTransfer.discard(result.urls, in: store)
+                return reportTransferError(full: true)
+            }
+        }
+        if result.failed { reportTransferError(full: false) }
     }
 
     private func cancelPendingPromiseDeliveries() {
@@ -2113,27 +2101,23 @@ final class ShelfService: ObservableObject {
     }
 
     private func singlePasteboardItems(from pasteboard: NSPasteboard) -> [Item] {
-        let fileURLs = fileURLs(from: pasteboard)
-        if !fileURLs.isEmpty {
-            return fileURLs.map { fileItem(for: .init(shelving: $0)) }
+        let files = fileURLs(from: pasteboard)
+        if !files.isEmpty { return files.map { fileItem(for: .init(shelving: $0)) } }
+
+        // Probe in priority order and only ask for an alternate representation
+        // when the preferred representation could not be stored.
+        func fallback() -> Item? {
+            if let animation = gifData(from: pasteboard).flatMap(gifItem(for:)) { return animation }
+            if let bitmap = NSImage(pasteboard: pasteboard).flatMap(imageItem(for:)) { return bitmap }
+            if let link = firstLink(on: pasteboard) { return linkItem(for: link) }
+            return pasteboard.string(forType: .string).flatMap(textItem(for:))
         }
-        if let gif = gifData(from: pasteboard),
-           let item = gifItem(for: gif) {
-            return [item]
-        }
-        if let image = NSImage(pasteboard: pasteboard),
-           let item = imageItem(for: image) {
-            return [item]
-        }
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [NSURL],
-           let url = urls.map({ $0 as URL }).first(where: { !$0.isFileURL }) {
-            return [linkItem(for: url)]
-        }
-        if let string = pasteboard.string(forType: .string),
-           let item = textItem(for: string) {
-            return [item]
-        }
-        return []
+        return fallback().map { [$0] } ?? []
+    }
+
+    private func firstLink(on pasteboard: NSPasteboard) -> URL? {
+        let links = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [NSURL]
+        return links?.lazy.map { $0 as URL }.first { !$0.isFileURL }
     }
 
     func fileURLs(from pasteboard: NSPasteboard) -> [URL] {
@@ -2153,24 +2137,10 @@ final class ShelfService: ObservableObject {
         if pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) {
             return ShelfPersistenceSupport.canAdd(existingLeaves: itemCount, newLeaves: 1)
         }
-        if !fileURLs(from: pasteboard).isEmpty {
-            return true
-        }
-        if pasteboardHasGIF(pasteboard) {
-            return true
-        }
-        if pasteboardHasImage(pasteboard) {
-            return true
-        }
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [NSURL],
-           urls.contains(where: { !($0 as URL).isFileURL }) {
-            return true
-        }
-        if let string = pasteboard.string(forType: .string),
-           !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return false
+        if !fileURLs(from: pasteboard).isEmpty || pasteboardHasGIF(pasteboard)
+            || pasteboardHasImage(pasteboard) || firstLink(on: pasteboard) != nil { return true }
+        guard let raw = pasteboard.string(forType: .string) else { return false }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func gifData(from pasteboard: NSPasteboard) -> Data? {
@@ -2251,24 +2221,13 @@ final class ShelfService: ObservableObject {
     }
 
     private func merge(_ additions: [Item], into targetID: UUID, in items: inout [Item]) -> Bool {
-        for index in items.indices {
-            if items[index].id == targetID {
-                switch items[index].payload {
-                case let .batch(children):
-                    items[index] = batchItem(id: items[index].id, children: children + additions)
-                case .file, .text, .link:
-                    items[index] = batchItem(id: items[index].id, children: [items[index]] + additions)
-                }
-                return true
-            }
-
-            guard case var .batch(children) = items[index].payload else { continue }
-            if merge(additions, into: targetID, in: &children) {
-                items[index] = batchItem(id: items[index].id, children: children)
-                return true
-            }
-        }
-        return false
+        let result = rewriting(targetID, in: items, change: { row in
+            let existing = row.isBatch ? row.batchItems : [row]
+            return batchItem(id: row.id, children: existing + additions)
+        }, rebuild: { batchItem(id: $0.id, children: $1) })
+        guard let result else { return false }
+        items = result
+        return true
     }
 
     private func retireOwnedPayloads(in removed: [Item]) {
@@ -2297,75 +2256,39 @@ final class ShelfService: ObservableObject {
     /// Payload files the shelf itself wrote (pasted images and GIFs) and may
     /// therefore delete; files the user dropped are never touched.
     private func ownedPayloadURLs(in item: Item) -> [URL] {
-        switch item.payload {
-        case let .file(url):
-            return isShelfOwnedFile(url) ? [url] : []
-        case .text, .link:
-            return []
-        case let .batch(items):
-            return items.flatMap { ownedPayloadURLs(in: $0) }
+        Item.Walk([item]).compactMap { row in
+            guard case let .file(url) = row.payload, isShelfOwnedFile(url) else { return nil }
+            return url
         }
     }
 
     private func removeItems(_ ids: Set<UUID>, from items: inout [Item], removed: inout [Item]) {
-        var kept: [Item] = []
-        for item in items {
-            if ids.contains(item.id) {
-                removed.append(item)
-                continue
+        items = items.compactMap { row -> Item? in
+            if ids.contains(row.id) {
+                removed.append(row)
+                return nil
             }
-
-            guard case var .batch(children) = item.payload else {
-                kept.append(item)
-                continue
-            }
-
+            guard case var .batch(children) = row.payload else { return row }
             removeItems(ids, from: &children, removed: &removed)
-            if children.isEmpty {
-                expandedBatches.remove(item.id)
-            } else if children.count == 1 {
-                expandedBatches.remove(item.id)
-                // The pile dissolves into its last item, which keeps its pin.
-                if pinnedIDs.contains(item.id) { pinnedIDs.insert(children[0].id) }
-                kept.append(children[0])
-            } else {
-                kept.append(batchItem(id: item.id, children: children))
-            }
+            if children.count > 1 { return batchItem(id: row.id, children: children) }
+            expandedBatches.remove(row.id)
+            guard let survivor = children.first else { return nil }
+            if pinnedIDs.contains(row.id) { pinnedIDs.insert(survivor.id) }
+            return survivor
         }
-        items = kept
     }
 
     private func visibleItems(in items: [Item]) -> [Item] {
-        var result: [Item] = []
-        for item in items {
-            result.append(item)
-            if expandedBatches.contains(item.id), case let .batch(children) = item.payload {
-                result.append(contentsOf: visibleItems(in: children))
-            }
-        }
-        return result
+        Array(Item.Walk(items, expanded: expandedBatches))
     }
 
     private func selectedItems(in items: [Item]) -> [Item] {
-        var result: [Item] = []
-        for item in items {
-            if selection.contains(item.id) { result.append(item) }
-            if case let .batch(children) = item.payload {
-                result.append(contentsOf: selectedItems(in: children))
-            }
-        }
-        return result
+        Item.Walk(items).filter { selection.contains($0.id) }
     }
 
     private func appendDragLeaves(from item: Item, to result: inout [Item], seen: inout Set<UUID>) {
-        switch item.payload {
-        case .file, .text, .link:
-            guard seen.insert(item.id).inserted else { return }
-            result.append(item)
-        case let .batch(items):
-            for child in items {
-                appendDragLeaves(from: child, to: &result, seen: &seen)
-            }
+        for leaf in Item.Walk([item]) where !leaf.isBatch && seen.insert(leaf.id).inserted {
+            result.append(leaf)
         }
     }
 
@@ -2374,47 +2297,19 @@ final class ShelfService: ObservableObject {
     }
 
     private func item(withID id: UUID, in items: [Item]) -> Item? {
-        for item in items {
-            if item.id == id { return item }
-            if case let .batch(children) = item.payload,
-               let found = self.item(withID: id, in: children) {
-                return found
-            }
-        }
-        return nil
+        Item.Walk(items).first { $0.id == id }
     }
 
     private func items(withIDs ids: Set<UUID>, in items: [Item]) -> [Item] {
-        var result: [Item] = []
-        for item in items {
-            if ids.contains(item.id) { result.append(item) }
-            if case let .batch(children) = item.payload {
-                result.append(contentsOf: self.items(withIDs: ids, in: children))
-            }
-        }
-        return result
+        Item.Walk(items).filter { ids.contains($0.id) }
     }
 
     private func allIDs(in items: [Item]) -> Set<UUID> {
-        var ids = Set<UUID>()
-        for item in items {
-            ids.insert(item.id)
-            if case let .batch(children) = item.payload {
-                ids.formUnion(allIDs(in: children))
-            }
-        }
-        return ids
+        Set(Item.Walk(items).map(\.id))
     }
 
     private func batchIDs(in items: [Item]) -> Set<UUID> {
-        var ids = Set<UUID>()
-        for item in items {
-            if case let .batch(children) = item.payload {
-                ids.insert(item.id)
-                ids.formUnion(batchIDs(in: children))
-            }
-        }
-        return ids
+        Set(Item.Walk(items).filter(\.isBatch).map(\.id))
     }
 
     private func cleanSelectionState() {
@@ -2430,15 +2325,7 @@ final class ShelfService: ObservableObject {
     }
 
     private func leafIDs(in items: [Item]) -> Set<UUID> {
-        var ids = Set<UUID>()
-        for item in items {
-            if case let .batch(children) = item.payload {
-                ids.formUnion(leafIDs(in: children))
-            } else {
-                ids.insert(item.id)
-            }
-        }
-        return ids
+        Set(Item.Walk(items).compactMap { $0.isBatch ? nil : $0.id })
     }
 
     private func cleanTemporaryFiles(keeping keptPaths: Set<String>, writtenBefore cutoff: Date) {
@@ -2514,53 +2401,44 @@ final class ShelfService: ObservableObject {
         let data = UserDefaults.standard.data(forKey: DefaultsKey.shelfItems)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            // The disk work (decode, existence checks, unmounted-volume
-            // handling) belongs off the main thread. Turning each entry into an
-            // Item does not: it builds the icon with AppKit drawing,
-            // NSWorkspace and SF Symbols, which are only safe on the main
-            // thread, so that step waits for the hop below.
-            var sanitized: [ShelfPersistedItem] = []
-            let store = ShelfPersistenceSupport.load(data)
-            switch store {
-            case let .items(decoded), let .partial(decoded):
-                sanitized = ShelfPersistenceSupport.sanitized(decoded, fileExists: { path in
-                    if FileManager.default.fileExists(atPath: path) { return true }
-                    // A file on an unmounted volume is not gone: the app can
-                    // launch at login before an external or network drive
-                    // appears, and dropping the item here would lose it the
-                    // moment the pruned list is saved back.
-                    if let volumeRoot = ShelfPersistenceSupport.unmountedVolumeRoot(of: path) {
-                        return !FileManager.default.fileExists(atPath: volumeRoot)
-                    }
-                    return false
-                }, resolveBookmark: Self.resolvedBookmarkPath)
-            case .unreadable:
-                break
+            func available(_ path: String) -> Bool {
+                let manager = FileManager.default
+                if manager.fileExists(atPath: path) { return true }
+                // A disconnected volume may reappear after login.
+                guard let volume = ShelfPersistenceSupport.unmountedVolumeRoot(of: path) else { return false }
+                return !manager.fileExists(atPath: volume)
             }
+            let store = ShelfPersistenceSupport.load(data)
+            let rows: [ShelfPersistedItem]
+            switch store {
+            case .unreadable: rows = []
+            case .items(let decoded), .partial(let decoded):
+                rows = ShelfPersistenceSupport.sanitized(decoded, fileExists: available,
+                                                         resolveBookmark: Self.resolvedBookmarkPath)
+            }
+
             DispatchQueue.main.async {
-                let restored = sanitized.compactMap { self.restoredItem(from: $0) }
+                // Build icons on the main thread. Admit whole piles in order,
+                // reserving space for anything dropped during the disk read.
+                let restored = rows.compactMap(self.restoredItem(from:))
                 let liveItemCount = self.itemCount
                 self.restoreCompleted = true
                 if !restored.isEmpty {
-                    var remaining = max(0, ShelfPersistenceSupport.maxLeaves - self.itemCount)
-                    let keptRestored = restored.filter { item in
-                        guard item.leafCount <= remaining else { return false }
-                        remaining -= item.leafCount
-                        return true
+                    var capacity = max(0, ShelfPersistenceSupport.maxLeaves - self.itemCount)
+                    var admitted: [Item] = []
+                    for tile in restored {
+                        let cost = tile.leafCount
+                        if cost > capacity { continue }
+                        capacity -= cost
+                        admitted.append(tile)
                     }
-                    self.items = keptRestored + self.items
-                    let restoredPins = Self.pinnedIDs(in: sanitized)
-                        .intersection(self.allIDs(in: keptRestored))
-                    if !restoredPins.isEmpty { self.pinnedIDs.formUnion(restoredPins) }
-                    self.startContentThumbnails(for: keptRestored)
+                    self.items = admitted + self.items
+                    let pins = self.allIDs(in: admitted).intersection(Self.pinnedIDs(in: rows))
+                    if !pins.isEmpty { self.pinnedIDs.formUnion(pins) }
+                    self.startContentThumbnails(for: admitted)
                 }
-                // A store this build could not read whole is not an empty
-                // shelf, and it is not the shelf either. Saving over it and
-                // sweeping the payload files it still references would turn
-                // entries this build cannot read into permanent loss — the
-                // dropped entry's file is still there and still referenced,
-                // unlike a `sanitized` drop, whose file is gone by definition.
-                // Both wait for a launch that can read the store again.
+                // Partial and unreadable stores can own files outside the
+                // restored set. Preserve both their bytes and their payloads.
                 guard case .items = store else { return }
                 if ShelfPersistenceSupport.needsPersistAfterRestore(
                     restoredIsEmpty: restored.isEmpty,

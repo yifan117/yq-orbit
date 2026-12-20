@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Rework version ordering, package ownership and store and catalog matching.
+// Modified by YQ Software Solutions on 2026-12-20: Index package owners and consolidate store and catalog lookups.
 
 import Foundation
 
@@ -311,30 +312,26 @@ enum AppUpdatesSupport {
                                apps: [InstalledApp])
         -> [Item] {
         guard !outdated.isEmpty else { return [] }
-        let recordsByToken = Dictionary(grouping: installed, by: \.token)
-        let claims = PackageClaims(installed)
-        return outdated.compactMap { update -> Item? in
-            guard update.kind == .cask, !update.isPinned else { return nil }
-            guard !ignoredTokens.contains(update.name) else { return nil }
-            guard !isUncomparable(update.currentVersion) else { return nil }
-            guard let records = recordsByToken[update.name], records.count == 1, let record = records.first,
-                  let bundle = packageBundle(for: record, apps: apps),
-                  !bundle.isFromAppStore, bundle.isUpdateCandidate,
-                  claims.uniqueOwner(of: bundle) == record.token else {
-                return nil
+        let ownership = PackageClaims(installed)
+        let byToken = Dictionary(grouping: installed, by: \.token)
+        var owners = [String: InstalledApp]()
+        var resolved = Set<String>()
+        var updates = [Item]()
+        for offer in outdated where offer.kind == .cask && !offer.isPinned {
+            let token = offer.name
+            guard !ignoredTokens.contains(token), !isUncomparable(offer.currentVersion) else { continue }
+            if resolved.insert(token).inserted,
+               let records = byToken[token], records.count == 1,
+               let app = packageBundle(for: records[0], apps: apps),
+               !app.isFromAppStore, app.isUpdateCandidate, ownership.uniqueOwner(of: app) == token {
+                owners[token] = app
             }
-            let installedVersion = bundle.version
-            guard isNewer(update.currentVersion, than: installedVersion) else { return nil }
-            return Item(id: "\(Source.packageManager.rawValue):\(update.name)",
-                        source: .packageManager,
-                        name: bundle.name,
-                        installedVersion: installedVersion,
-                        latestVersion: versionCore(update.currentVersion),
-                        token: update.name,
-                        bundlePath: bundle.path,
-                        storePage: nil,
-                        bundleID: bundle.bundleID)
+            guard let app = owners[token], isNewer(offer.currentVersion, than: app.version) else { continue }
+            updates.append(Item(id: "\(Source.packageManager.rawValue):\(token)", source: .packageManager,
+                                name: app.name, installedVersion: app.version, latestVersion: versionCore(offer.currentVersion),
+                                token: token, bundlePath: app.path, storePage: nil, bundleID: app.bundleID))
         }
+        return updates
     }
 
     static func packageBundle(for record: HomebrewCaskRecord,
@@ -435,27 +432,26 @@ enum AppUpdatesSupport {
 
     static func storeLookupURL(bundleIDs: [String], country: String?) -> URL? {
         guard !bundleIDs.isEmpty else { return nil }
-        var components = URLComponents(string: "https://itunes.apple.com/lookup")
-        var query = [URLQueryItem(name: "bundleId", value: bundleIDs.joined(separator: ",")),
-                     URLQueryItem(name: "entity", value: "macSoftware")]
-        if let country, !country.isEmpty {
-            query.append(URLQueryItem(name: "country", value: country))
-        }
-        components?.queryItems = query
-        return components?.url
+        return lookup("https://itunes.apple.com/lookup",
+                      [("bundleId", bundleIDs.joined(separator: ",")), ("entity", "macSoftware")],
+                      country: country, key: "country")
     }
 
     static func storeIDLookupURL(ids: [String], country: String?) -> URL? {
-        guard !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
-        var components = URLComponents(string: "https://uclient-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup")
-        var query = [URLQueryItem(name: "id", value: ids.joined(separator: ",")),
-                     URLQueryItem(name: "version", value: "2"),
-                     URLQueryItem(name: "p", value: "mdm-lockup"),
-                     URLQueryItem(name: "caller", value: "MDM"),
-                     URLQueryItem(name: "platform", value: "macappstore")]
-        if let country, !country.isEmpty { query.append(URLQueryItem(name: "cc", value: country)) }
-        components?.queryItems = query
-        return components?.url
+        guard !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } })
+        else { return nil }
+        return lookup("https://uclient-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup",
+                      [("id", ids.joined(separator: ",")), ("version", "2"), ("p", "mdm-lockup"),
+                       ("caller", "MDM"), ("platform", "macappstore")], country: country, key: "cc")
+    }
+
+    private static func lookup(_ endpoint: String, _ fields: [(String, String)],
+                               country: String?, key: String) -> URL? {
+        var url = URLComponents(string: endpoint)
+        var items = fields.map { URLQueryItem(name: $0.0, value: $0.1) }
+        if let country, !country.isEmpty { items.append(URLQueryItem(name: key, value: country)) }
+        url?.queryItems = items
+        return url?.url
     }
 
     /// The platform-specific lookup supplies the Mac build and Mac minimum
@@ -565,23 +561,25 @@ enum AppUpdatesSupport {
     /// a comparable version and macOS compatibility. Unknown fields remain
     /// ignored, while an unknown macOS constraint makes that entry ineligible.
     static func parseOnlineCatalog(_ data: Data) -> [CatalogEntry]? {
-        guard let rawEntries = try? JSONDecoder().decode([RawCatalogEntry].self, from: data) else {
-            return nil
+        guard let records = try? JSONDecoder().decode([RawCatalogEntry].self, from: data) else { return nil }
+        var catalog = [CatalogEntry]()
+        for record in records {
+            var names = [String]()
+            var ids = [String]()
+            for artifact in record.artifacts {
+                names += artifact.installedNames
+                for action in artifact.uninstall ?? [] { ids += action.quit }
+            }
+            let apps = uniqueNonempty(names)
+            let identifiers = uniqueNonempty(ids)
+            guard !apps.isEmpty || !identifiers.isEmpty else { continue }
+            let constraints = record.dependsOn?.macOS ?? [:]
+            catalog.append(.init(token: record.token, version: record.version, appNames: apps,
+                                 bundleIDs: identifiers, minimumOSVersions: constraints[">="] ?? [],
+                                 exactOSVersions: constraints["=="] ?? [],
+                                 hasUnsupportedOSConstraint: !Set(constraints.keys).isSubset(of: [">=", "=="])))
         }
-        return rawEntries.compactMap { raw in
-            let appNames = uniqueNonempty(raw.artifacts.flatMap(\.installedNames))
-            let bundleIDs = uniqueNonempty(raw.artifacts.flatMap { $0.uninstall?.flatMap(\.quit) ?? [] })
-            guard !appNames.isEmpty || !bundleIDs.isEmpty else { return nil }
-            let constraints = raw.dependsOn?.macOS ?? [:]
-            return CatalogEntry(
-                token: raw.token,
-                version: raw.version,
-                appNames: appNames,
-                bundleIDs: bundleIDs,
-                minimumOSVersions: constraints[">="] ?? [],
-                exactOSVersions: constraints["=="] ?? [],
-                hasUnsupportedOSConstraint: constraints.keys.contains { $0 != ">=" && $0 != "==" })
-        }
+        return catalog
     }
 
     /// A missing body, failed HTTP response or malformed document all mean

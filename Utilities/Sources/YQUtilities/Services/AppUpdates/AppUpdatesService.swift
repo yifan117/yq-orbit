@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rework scan coordination, metadata reads and update batches.
 
 import AppKit
 import Combine
@@ -71,6 +72,7 @@ final class AppUpdatesService: ObservableObject {
     var updateHandoffPending: Bool {
         !pendingUpdateHandoffs.isEmpty
     }
+
     private var onlineCatalogCache: (loadedAt: Date, entries: [AppUpdatesSupport.CatalogEntry])?
     /// Alive only while an upgrade this service started is running, so the
     /// list refreshes itself even when no window is on screen to notice.
@@ -164,66 +166,54 @@ final class AppUpdatesService: ObservableObject {
         lastError = nil
         scanGeneration += 1
         let generation = scanGeneration
-        let includeHomebrewApps = preferences.packages
-        let includeAppStore = preferences.store
-        let includeOnlineCatalog = preferences.online
         let country = Locale.current.region?.identifier
-        // A restore can happen while reading receipts or waiting on a batch.
-        // Let outstanding requests finish, but never start another with stale rules.
-        let mayQuery = preferences.requestGuard(in: UserDefaults.standard) { AppFeature.appUpdates.isAvailable }
-
+        let mayQuery = preferences.requestGuard(in: .standard) { AppFeature.appUpdates.isAvailable }
         workQueue.async { [weak self] in
             guard let self else { return }
-            let apps = Self.scanInstalledApps(includePublisherFeeds: includeOnlineCatalog,
+            let apps = Self.scanInstalledApps(includePublisherFeeds: preferences.online,
                                               excludedBundleIDs: excludedBundleIDs)
-            let packageResult = (includeHomebrewApps || includeOnlineCatalog) && mayQuery()
-                ? self.packageManagerFindings(apps: apps, includeUpdates: includeHomebrewApps, mayQuery: mayQuery)
-                : PackageResult(items: [], coveredPaths: [], available: true,
-                                onlineCoverageAvailable: true)
-            let coveredPaths = packageResult.coveredPaths
-            let storeCandidates = includeAppStore
-                ? AppUpdatesSupport.appStoreCandidates(
-                    apps: apps, coveredPaths: Set(packageResult.items.compactMap(\.bundlePath)))
-                : []
-            let onlineCandidates = includeOnlineCatalog
-                && packageResult.onlineCoverageAvailable
-                ? AppUpdatesSupport.onlineCatalogCandidates(apps: apps, coveredPaths: coveredPaths)
-                : []
+            let packageResult: PackageResult
+            if (preferences.packages || preferences.online) && mayQuery() {
+                packageResult = self.packageManagerFindings(apps: apps, includeUpdates: preferences.packages,
+                                                            mayQuery: mayQuery)
+            } else {
+                packageResult = PackageResult(items: [], coveredPaths: [], available: true,
+                                              onlineCoverageAvailable: true)
+            }
+            // Store offers yield to actual package updates. The online check
+            // yields to every app with an identified package owner.
+            let store = preferences.store ? AppUpdatesSupport.appStoreCandidates(
+                apps: apps, coveredPaths: Set(packageResult.items.compactMap(\.bundlePath))) : []
+            let onlineCandidates = preferences.online ? AppUpdatesSupport.onlineCatalogCandidates(
+                apps: apps, coveredPaths: packageResult.coveredPaths) : []
             let os = ProcessInfo.processInfo.operatingSystemVersion
-            let operatingSystemVersion = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+            let system = [os.majorVersion, os.minorVersion, os.patchVersion].map(String.init).joined(separator: ".")
             let group = DispatchGroup()
             var storeResult = SourceResult(items: [], available: true)
-            var feedResult = SourceResult(items: [], available: true)
-            var onlineResult = SourceResult(
-                items: [],
-                available: !includeOnlineCatalog || packageResult.onlineCoverageAvailable,
-                uncheckedApps: includeOnlineCatalog && !packageResult.onlineCoverageAvailable
-                    ? AppUpdatesSupport.onlineCatalogCandidates(apps: apps, coveredPaths: coveredPaths)
-                    : [])
-
+            var feedResult = storeResult
+            var onlineResult = storeResult
             group.enter()
-            self.storeFindings(for: storeCandidates,
-                               country: country,
-                               mayQuery: mayQuery,
-                               operatingSystemVersion: operatingSystemVersion) {
-                storeResult = $0
+            self.storeFindings(for: store, country: country, mayQuery: mayQuery,
+                               operatingSystemVersion: system) { reply in
+                storeResult = reply
                 group.leave()
             }
-            if includeOnlineCatalog, onlineResult.available {
-                group.enter()
-                self.publisherFindings(for: onlineCandidates,
-                                       mayQuery: mayQuery,
-                                       operatingSystemVersion: operatingSystemVersion) {
-                    feedResult = $0
-                    group.leave()
-                }
-                group.enter()
-                self.onlineCatalogFindings(for: onlineCandidates,
-                                           mayQuery: mayQuery,
-                                           operatingSystemVersion: operatingSystemVersion,
-                                           forceRefresh: !automatic) {
-                    onlineResult = $0
-                    group.leave()
+            if preferences.online {
+                if packageResult.onlineCoverageAvailable {
+                    group.enter()
+                    self.publisherFindings(for: onlineCandidates, mayQuery: mayQuery,
+                                           operatingSystemVersion: system) { reply in
+                        feedResult = reply
+                        group.leave()
+                    }
+                    group.enter()
+                    self.onlineCatalogFindings(for: onlineCandidates, mayQuery: mayQuery,
+                                               operatingSystemVersion: system, forceRefresh: !automatic) { reply in
+                        onlineResult = reply
+                        group.leave()
+                    }
+                } else {
+                    onlineResult = SourceResult(items: [], available: false, uncheckedApps: onlineCandidates)
                 }
             }
             group.notify(queue: self.workQueue) {
@@ -282,16 +272,12 @@ final class AppUpdatesService: ObservableObject {
         }
         allItems = scannedItems
         let newItems = AppUpdatesSupport.visibleItems(scannedItems, rules: rules)
-        // What was already announced survives relaunches, unlike knownIDs:
-        // otherwise the first background check of every launch would speak up
-        // about the same pending update again. Findings that are gone drop out,
-        // so an app updating again later is announced again.
-        var announced = Self.announcedIDs().intersection(newItems.map(\.id))
-        let fresh = newItems.filter { !announced.contains($0.id) }
-        selection = AppUpdatesSupport.reconciledSelection(previous: selection,
-                                                          knownIDs: knownIDs,
-                                                          items: newItems)
-        knownIDs = Set(newItems.map(\.id))
+        // Preserve earlier announcements only for IDs still visible. Count
+        // rows separately since a scan can contain more than one copy.
+        let visibleIDs = Set(newItems.map(\.id))
+        let announced = Self.announcedIDs().intersection(visibleIDs)
+        selection = AppUpdatesSupport.reconciledSelection(previous: selection, knownIDs: knownIDs, items: newItems)
+        knownIDs = visibleIDs
         items = newItems
         packageManagerAvailable = available
         onlineCatalogAvailable = catalogAvailable
@@ -306,13 +292,14 @@ final class AppUpdatesService: ObservableObject {
         lastCheck = now
         UserDefaults.standard.set(now.timeIntervalSince1970, forKey: DefaultsKey.appUpdatesLastCheck)
         UserDefaults.standard.set(newItems.count, forKey: DefaultsKey.appUpdatesLastCount)
-        if shouldFinishAutomatically {
-            if notifyIfWanted(freshCount: fresh.count, total: newItems.count) {
-                announced = Set(newItems.map(\.id))
-            }
-            scheduleNext()
+        guard shouldFinishAutomatically else {
+            Self.saveAnnouncedIDs(announced)
+            return
         }
-        Self.saveAnnouncedIDs(announced)
+        let fresh = newItems.lazy.filter { !announced.contains($0.id) }.count
+        let notified = notifyIfWanted(freshCount: fresh, total: newItems.count)
+        scheduleNext()
+        Self.saveAnnouncedIDs(notified ? visibleIDs : announced)
     }
 
     /// Only the background pass speaks up, and only about apps the person has
@@ -348,39 +335,31 @@ final class AppUpdatesService: ObservableObject {
 
     private func packageManagerFindings(apps: [AppUpdatesSupport.InstalledApp],
                                         includeUpdates: Bool, mayQuery: () -> Bool) -> PackageResult {
-        guard let brewPath = HomebrewCommandBuilder.candidatePaths.first(where: {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }) else {
-            return PackageResult(items: [], coveredPaths: [], available: !includeUpdates,
-                                 onlineCoverageAvailable: true)
+        let files = FileManager.default
+        guard let brew = HomebrewCommandBuilder.candidatePaths.first(where: { files.isExecutableFile(atPath: $0) })
+        else {
+            return PackageResult(items: [], coveredPaths: [], available: !includeUpdates, onlineCoverageAvailable: true)
         }
-        let installedOutput = Self.runCommand(HomebrewCommandBuilder.installed(brewPath: brewPath),
-                                              environment: HomebrewEnvironment.forBrew)
-        let records = installedOutput.status == 0
-            ? (try? HomebrewParser.parseInstalledCaskRecords(installedOutput.output)) ?? []
-            : []
+
+        let listing = Self.runCommand(HomebrewCommandBuilder.installed(brewPath: brew),
+                                      environment: HomebrewEnvironment.forBrew)
+        let listed = listing.status == 0
+        let records = listed ? (try? HomebrewParser.parseInstalledCaskRecords(listing.output)) ?? [] : []
         let inventory = AppUpdatesSupport.PackageInventory(installed: records, apps: apps)
-        let coveredPaths = inventory.coveredPaths
-        guard includeUpdates, mayQuery() else {
-            return PackageResult(items: [], coveredPaths: coveredPaths, available: true,
-                                 onlineCoverageAvailable: installedOutput.status == 0)
+        let paths = inventory.coveredPaths
+        func result(_ offers: [AppUpdatesSupport.Item] = []) -> PackageResult {
+            PackageResult(items: offers, coveredPaths: paths, available: true, onlineCoverageAvailable: listed)
         }
-        let outdatedOutput = Self.runCommand(
-            HomebrewCommandBuilder.outdatedCasksIncludingSelfUpdating(brewPath: brewPath),
-            environment: HomebrewEnvironment.forBrew)
-        guard installedOutput.status == 0, outdatedOutput.status == 0 else {
-            let failure = [outdatedOutput, installedOutput].first { $0.status != 0 }
-            let message = failure.map { HomebrewProgressParser.visibleError(from: $0.output) } ?? ""
-            DispatchQueue.main.async { [weak self] in
-                self?.lastError = message.isEmpty ? nil : message
-            }
-            return PackageResult(items: [], coveredPaths: coveredPaths, available: true,
-                                 onlineCoverageAvailable: installedOutput.status == 0)
+        guard includeUpdates && mayQuery() else { return result() }
+        let report = Self.runCommand(HomebrewCommandBuilder.outdatedCasksIncludingSelfUpdating(brewPath: brew),
+                                     environment: HomebrewEnvironment.forBrew)
+        if let failure = [report, listing].first(where: { $0.status != 0 }) {
+            let message = HomebrewProgressParser.visibleError(from: failure.output)
+            DispatchQueue.main.async { [weak self] in self?.lastError = message.isEmpty ? nil : message }
+            return result()
         }
-        let updates = (try? HomebrewParser.parseOutdatedCommandOutput(outdatedOutput.output)) ?? [:]
-        let items = inventory.updates(outdated: Array(updates.values), ignoredTokens: Self.ownPackageTokens)
-        return PackageResult(items: items, coveredPaths: coveredPaths, available: true,
-                             onlineCoverageAvailable: true)
+        let outdated = (try? HomebrewParser.parseOutdatedCommandOutput(report.output)) ?? [:]
+        return result(inventory.updates(outdated: Array(outdated.values), ignoredTokens: Self.ownPackageTokens))
     }
 
     // MARK: - App Store source
@@ -409,39 +388,39 @@ final class AppUpdatesService: ObservableObject {
                               country: String?, preferStoreIDs: Bool,
                               mayQuery: () -> Bool,
                               completion: @escaping ([String: AppUpdatesSupport.StoreEntry]) -> Void) {
-        guard !candidates.isEmpty else {
-            completion([:])
-            return
-        }
+        guard !candidates.isEmpty else { return completion([:]) }
+        let pending = DispatchGroup()
+        let replies = StoreReplies()
         let groups = Dictionary(grouping: candidates) { preferStoreIDs && $0.storeID != nil }
-        var merged: [String: AppUpdatesSupport.StoreEntry] = [:]
-        let group = DispatchGroup()
-        let lock = NSLock()
-
-        for (useIDs, apps) in groups {
-            for start in stride(from: 0, to: apps.count, by: AppUpdatesSupport.storeLookupBatchSize) {
-                let batch = Array(apps[start..<min(start + AppUpdatesSupport.storeLookupBatchSize, apps.count)])
-                let lookup = useIDs
+        for (byID, apps) in groups {
+            var remaining = apps[...]
+            while !remaining.isEmpty {
+                let batch = remaining.prefix(AppUpdatesSupport.storeLookupBatchSize)
+                remaining = remaining.dropFirst(batch.count)
+                let address = byID
                     ? AppUpdatesSupport.storeIDLookupURL(ids: batch.compactMap(\.storeID), country: country)
                     : AppUpdatesSupport.storeLookupURL(bundleIDs: batch.map(\.bundleID), country: country)
-                guard let url = lookup else { continue }
+                guard let address else { continue }
                 guard mayQuery() else { break }
-                group.enter()
-                lookupSession.dataTask(with: url) { data, response, error in
-                    defer { group.leave() }
-                    let body = error == nil ? data : nil
-                    let statusCode = (response as? HTTPURLResponse)?.statusCode
-                    let entries = useIDs
-                        ? AppUpdatesSupport.storeMetadataResponse(body, statusCode: statusCode)
-                        : AppUpdatesSupport.storeLookupResponse(body, statusCode: statusCode)
-                    lock.lock()
-                    merged.merge(entries) { _, new in new }
-                    lock.unlock()
+                pending.enter()
+                lookupSession.dataTask(with: address) { data, response, error in
+                    let status = (response as? HTTPURLResponse)?.statusCode
+                    let parse = byID ? AppUpdatesSupport.storeMetadataResponse : AppUpdatesSupport.storeLookupResponse
+                    replies.add(parse(error == nil ? data : nil, status))
+                    pending.leave()
                 }.resume()
             }
         }
+        pending.notify(queue: workQueue) { completion(replies.entries) }
+    }
 
-        group.notify(queue: workQueue) { completion(merged) }
+    private final class StoreReplies {
+        private let lock = NSLock()
+        private(set) var entries: [String: AppUpdatesSupport.StoreEntry] = [:]
+
+        func add(_ batch: [String: AppUpdatesSupport.StoreEntry]) {
+            lock.withLock { entries.merge(batch) { _, latest in latest } }
+        }
     }
 
     // MARK: - Online catalog source
@@ -485,16 +464,10 @@ final class AppUpdatesService: ObservableObject {
                                    mayQuery: @escaping () -> Bool = { true },
                                    operatingSystemVersion: String,
                                    completion: @escaping (SourceResult) -> Void) {
-        var grouped: [AppUpdateFeedSupport.Feed: [AppUpdatesSupport.InstalledApp]] = [:]
-        for app in candidates {
-            if let feed = app.updateFeed { grouped[feed, default: []].append(app) }
-        }
-        let feeds = Array(grouped)
-        var items: [AppUpdatesSupport.Item] = []
-        var checkedPaths = Set<String>()
-        var uncheckedPaths = Set<String>()
-        var catalogFallbackPaths = Set<String>()
-        var complete = true
+        let feeds = Dictionary(grouping: candidates.compactMap { app in
+            app.updateFeed.map { (feed: $0, app: app) }
+        }, by: \.feed).map { (feed: $0.key, apps: $0.value.map(\.app)) }
+        var accumulated = AppUpdateFeedSupport.Findings()
         let deadline = Date().addingTimeInterval(60)
         var kernelBytes = [CChar](repeating: 0, count: 256)
         var kernelSize = kernelBytes.count
@@ -506,42 +479,42 @@ final class AppUpdatesService: ObservableObject {
         let architecture = "x86_64"
         #endif
 
-        // Four at a time, coalesced by URL, with a ceiling for the whole pass.
-        // All accumulated results are confined to workQueue.
-        func checkBatch(_ start: Int) {
-            guard start < feeds.count, Date() < deadline, mayQuery() else {
-                // A feed the deadline cut off was not checked, so keep its apps named.
-                uncheckedPaths.formUnion(feeds[start...].flatMap { $0.value.map(\.path) })
-                completion(SourceResult(items: items, available: complete && start >= feeds.count,
-                                        checkedPaths: checkedPaths,
-                                        uncheckedApps: candidates.filter {
-                                            uncheckedPaths.contains($0.path)
-                                        }, catalogFallbackPaths: catalogFallbackPaths))
+        // Only the serial work queue advances a batch or merges a response.
+        func checkBatch(_ remaining: ArraySlice<(feed: AppUpdateFeedSupport.Feed,
+                                                  apps: [AppUpdatesSupport.InstalledApp])>) {
+            guard !remaining.isEmpty, Date() < deadline, mayQuery() else {
+                for group in remaining { accumulated.uncheckedPaths.formUnion(group.apps.map(\.path)) }
+                completion(SourceResult(
+                    items: accumulated.items, available: remaining.isEmpty && accumulated.complete,
+                    checkedPaths: accumulated.checkedPaths,
+                    uncheckedApps: candidates.filter { accumulated.uncheckedPaths.contains($0.path) },
+                    catalogFallbackPaths: accumulated.catalogFallbackPaths))
                 return
             }
-            let end = min(start + 4, feeds.count)
-            let group = DispatchGroup()
-            for (feed, apps) in feeds[start..<end] {
+
+            let batch = remaining.prefix(4)
+            let waiting = DispatchGroup()
+            for (feed, apps) in batch {
                 guard mayQuery() else { break }
-                group.enter()
-                AppUpdateFeedLoader.load(feed.url) { loadResult in
+                waiting.enter()
+                AppUpdateFeedLoader.load(feed.url) { response in
                     self.workQueue.async {
-                        defer { group.leave() }
-                        let findings = AppUpdateFeedSupport.findings(
-                            loadResult: loadResult, format: feed.format, apps: apps,
+                        let answer = AppUpdateFeedSupport.findings(
+                            loadResult: response, format: feed.format, apps: apps,
                             operatingSystemVersion: operatingSystemVersion,
                             kernelVersion: kernelVersion, architecture: architecture)
-                        items.append(contentsOf: findings.items)
-                        checkedPaths.formUnion(findings.checkedPaths)
-                        uncheckedPaths.formUnion(findings.uncheckedPaths)
-                        catalogFallbackPaths.formUnion(findings.catalogFallbackPaths)
-                        complete = complete && findings.complete
+                        accumulated.items += answer.items
+                        accumulated.checkedPaths.formUnion(answer.checkedPaths)
+                        accumulated.uncheckedPaths.formUnion(answer.uncheckedPaths)
+                        accumulated.catalogFallbackPaths.formUnion(answer.catalogFallbackPaths)
+                        if !answer.complete { accumulated.complete = false }
+                        waiting.leave()
                     }
                 }
             }
-            group.notify(queue: self.workQueue) { checkBatch(end) }
+            waiting.notify(queue: self.workQueue) { checkBatch(remaining.dropFirst(batch.count)) }
         }
-        checkBatch(0)
+        checkBatch(feeds[...])
     }
 
     private func onlineCatalogFindings(for candidates: [AppUpdatesSupport.InstalledApp],
@@ -555,31 +528,27 @@ final class AppUpdatesService: ObservableObject {
         }
 
         let now = Date()
-        if !forceRefresh, let cache = onlineCatalogCache {
-            let age = now.timeIntervalSince(cache.loadedAt)
-            if age >= 0, age < Self.onlineCatalogCacheLifetime {
-                completion(onlineResult(candidates: candidates,
-                                        catalog: cache.entries,
-                                        operatingSystemVersion: operatingSystemVersion))
-                return
-            }
+        if !forceRefresh, let saved = onlineCatalogCache,
+           (0..<Self.onlineCatalogCacheLifetime).contains(now.timeIntervalSince(saved.loadedAt)) {
+            return completion(onlineResult(candidates: candidates, catalog: saved.entries,
+                                           operatingSystemVersion: operatingSystemVersion))
         }
 
         var request = URLRequest(url: AppUpdatesSupport.onlineCatalogURL)
         if forceRefresh { request.cachePolicy = .reloadIgnoringLocalCacheData }
-        catalogSession.dataTask(with: request) { [weak self] data, response, _ in
+        catalogSession.dataTask(with: request) { [weak self] bytes, response, _ in
             guard let self else { return }
-            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            let status = (response as? HTTPURLResponse)?.statusCode
             self.workQueue.async {
-                guard mayQuery(), let entries = AppUpdatesSupport.parseOnlineCatalogResponse(
-                    data, statusCode: statusCode) else {
+                let catalog = mayQuery() ? AppUpdatesSupport.parseOnlineCatalogResponse(bytes, statusCode: status) : nil
+                switch catalog {
+                case nil:
                     completion(SourceResult(items: [], available: false, uncheckedApps: candidates))
-                    return
+                case let entries?:
+                    self.onlineCatalogCache = (Date(), entries)
+                    completion(self.onlineResult(candidates: candidates, catalog: entries,
+                                                 operatingSystemVersion: operatingSystemVersion))
                 }
-                self.onlineCatalogCache = (Date(), entries)
-                completion(self.onlineResult(candidates: candidates,
-                                             catalog: entries,
-                                             operatingSystemVersion: operatingSystemVersion))
             }
         }.resume()
     }
@@ -846,50 +815,47 @@ final class AppUpdatesService: ObservableObject {
 
     private static func scannedApp(at url: URL, includePublisherFeeds: Bool,
                                    excludedBundleIDs: Set<String> = []) -> AppUpdatesSupport.InstalledApp? {
-        let infoURL = url.appendingPathComponent("Contents/Info.plist")
-        guard let data = try? Data(contentsOf: infoURL),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
-                as? [String: Any] else { return nil }
-        guard let bundleID = plist["CFBundleIdentifier"] as? String,
-              !isOwnBundle(bundleID) else { return nil }
-        let version = (plist["CFBundleShortVersionString"] as? String)
-            ?? (plist["CFBundleVersion"] as? String) ?? ""
-        var name = url.deletingPathExtension().lastPathComponent
-        if let display = plist["CFBundleDisplayName"] as? String, !display.isEmpty {
-            name = display
-        }
-        // A store purchase always carries its receipt inside the bundle; it
-        // is the only reliable marker macOS gives.
-        let hasReceipt = FileManager.default.fileExists(
-            atPath: url.appendingPathComponent("Contents/_MASReceipt/receipt").path)
-        // Keep the local match without looking up store metadata or reading update feeds.
+        let contents = url.appendingPathComponent("Contents", isDirectory: true)
+        let files = FileManager.default
+        guard let bytes = try? Data(contentsOf: contents.appendingPathComponent("Info.plist")),
+              let attributes = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+              let bundleID = attributes["CFBundleIdentifier"] as? String, !isOwnBundle(bundleID)
+        else { return nil }
+        let version = (attributes["CFBundleShortVersionString"] as? String)
+            ?? (attributes["CFBundleVersion"] as? String) ?? ""
+        let title = attributes["CFBundleDisplayName"] as? String
+        let name = title.flatMap { $0.isEmpty ? nil : $0 } ?? url.deletingPathExtension().lastPathComponent
+        let hasReceipt = files.fileExists(atPath: contents.appendingPathComponent("_MASReceipt/receipt").path)
         if excludedBundleIDs.contains(bundleID) {
-            return AppUpdatesSupport.InstalledApp(name: name, bundleID: bundleID, path: url.standardizedFileURL.path,
-                                                  version: version, isFromAppStore: hasReceipt, isExcluded: true)
+            return .init(name: name, bundleID: bundleID, path: url.standardizedFileURL.path,
+                         version: version, isFromAppStore: hasReceipt, isExcluded: true)
         }
-        let metadata = hasReceipt ? MDItemCreate(nil, url.path as CFString) : nil
-        let storeID = metadata.flatMap {
-            MDItemCopyAttribute($0, "kMDItemAppStoreAdamID" as CFString) as? NSNumber
-        }.map(\.stringValue)
+
+        func resource(_ name: String, limit: Int) -> URL? {
+            let file = contents.appendingPathComponent("Resources/" + name)
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= limit else { return nil }
+            return file
+        }
+        var storeID: String?
         var updateFeed: AppUpdateFeedSupport.Feed?
-        if includePublisherFeeds, !hasReceipt {
-            let configurationURL = url.appendingPathComponent("Contents/Resources/app-update.yml")
-            let configurationSize = (try? configurationURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-            let configuration = configurationSize.map { $0 <= 64 * 1_024 } == true
-                ? (try? String(contentsOf: configurationURL, encoding: .utf8)) : nil
-            updateFeed = AppUpdateFeedSupport.feed(info: plist, configuration: configuration)
+        if hasReceipt {
+            if let metadata = MDItemCreate(nil, url.path as CFString) {
+                let number = MDItemCopyAttribute(metadata, "kMDItemAppStoreAdamID" as CFString) as? NSNumber
+                storeID = number?.stringValue
+            }
+        } else if includePublisherFeeds {
+            let text = resource("app-update.yml", limit: 65_536).flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+            updateFeed = AppUpdateFeedSupport.feed(info: attributes, configuration: text)
         }
-        // Positron keeps its own release beside its code, not in its bundle.
-        let productURL = url.appendingPathComponent("Contents/Resources/app/product.json")
-        let productSize = (try? productURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-        let productFile = productSize.map { $0 <= 256 * 1_024 } == true ? (try? Data(contentsOf: productURL)) : nil
-        let product = AppUpdatesSupport.productRelease(productFile)
+        let file = resource("app/product.json", limit: 262_144).flatMap { try? Data(contentsOf: $0) }
+        let product = AppUpdatesSupport.productRelease(file)
         return AppUpdatesSupport.InstalledApp(name: name,
                                               bundleID: bundleID,
                                               path: url.standardizedFileURL.path,
                                               version: product?.version ?? version,
                                               isFromAppStore: hasReceipt,
-                                              buildVersion: product?.build ?? plist["CFBundleVersion"] as? String ?? "",
+                                              buildVersion: product?.build ?? attributes["CFBundleVersion"] as? String ?? "",
                                               storeID: storeID,
                                               updateFeed: updateFeed)
     }

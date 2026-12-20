@@ -62,6 +62,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated recording and media workflows. Added timing and editing regression checks.
 
+**20 December 2026 · YQ Software Solutions.** Updated command handling, Shelf, clipboard, Finder and file management helpers. Added tests for matching and file operations.
+
 **20 December 2026 · YQ Software Solutions.** Reimplemented Finder transfer
 progress, move reconciliation, shortcut handling, rename focus checks and
 image paste delivery. Updated clipboard history writes and automatic clearing.

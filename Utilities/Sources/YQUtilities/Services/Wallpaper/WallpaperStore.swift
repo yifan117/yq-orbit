@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Apply cancellation and backup checks during store replacement.
 
 import Foundation
 
@@ -61,41 +62,26 @@ enum WallpaperStore {
     static func setImageOnAllSpaces(_ imageURL: URL,
                                     shouldContinue: () -> Bool = { true }) -> Bool {
         let url = imageURL.standardizedFileURL
-        guard shouldContinue() else { return false }
-        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let files = FileManager.default
+        guard shouldContinue(), files.fileExists(atPath: url.path) else { return false }
         let index = indexURL
-        guard FileManager.default.fileExists(atPath: index.path) else { return false }
-
-        let data: Data
+        guard files.fileExists(atPath: index.path) else { return false }
         do {
-            data = try Data(contentsOf: index)
+            let original = try Data(contentsOf: index)
+            guard shouldContinue(),
+                  var document = try PropertyListSerialization.propertyList(
+                    from: original, options: [.mutableContainers], format: nil
+                  ) as? [String: Any],
+                  WallpaperSupport.patchStoreRoot(&document, imageURL: url),
+                  shouldContinue(), ensureBackup(of: index), shouldContinue()
+            else { return false }
+            let replacement = try PropertyListSerialization.data(
+                fromPropertyList: document, format: .binary, options: 0)
+            guard shouldContinue() else { return false }
+            try replacement.write(to: index, options: .atomic)
         } catch {
             return false
         }
-        guard shouldContinue() else { return false }
-        var format = PropertyListSerialization.PropertyListFormat.binary
-        guard var root = try? PropertyListSerialization.propertyList(
-            from: data, options: [.mutableContainers], format: &format
-        ) as? [String: Any]
-        else { return false }
-
-        guard WallpaperSupport.patchStoreRoot(&root, imageURL: url) else { return false }
-        guard shouldContinue() else { return false }
-
-        guard ensureBackup(of: index) else { return false }
-        guard shouldContinue() else { return false }
-
-        guard let written = try? PropertyListSerialization.data(
-            fromPropertyList: root, format: .binary, options: 0
-        ) else { return false }
-
-        guard shouldContinue() else { return false }
-        do {
-            try written.write(to: index, options: .atomic)
-        } catch {
-            return false
-        }
-
         guard shouldContinue() else { return false }
         // agent keeps the old tree until restarted
         _ = Shell.run("/usr/bin/killall", ["WallpaperAgent"])
@@ -118,13 +104,9 @@ enum WallpaperStore {
     }
 
     static func removeBackup() {
-        let backup = backupURL
-        if FileManager.default.fileExists(atPath: backup.path) {
-            try? FileManager.default.removeItem(at: backup)
-        }
-        let legacy = legacySystemBackupURL
-        if FileManager.default.fileExists(atPath: legacy.path) {
-            try? FileManager.default.removeItem(at: legacy)
+        let files = FileManager.default
+        for copy in [backupURL, legacySystemBackupURL] where files.fileExists(atPath: copy.path) {
+            try? files.removeItem(at: copy)
         }
     }
 }

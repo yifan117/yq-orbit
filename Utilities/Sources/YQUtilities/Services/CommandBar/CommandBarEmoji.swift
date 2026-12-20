@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 // Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
@@ -181,12 +182,12 @@ enum CommandBarEmoji {
         guard let raw = stripped.applyingTransform(StringTransform("Any-Name"), reverse: false)
         else { return nil }
         // The transform yields "\N{HEAVY BLACK HEART}" per scalar.
-        let names = raw.components(separatedBy: "\\N{")
-            .dropFirst()
-            .map { $0.components(separatedBy: "}").first ?? "" }
-            .filter { !$0.isEmpty && !$0.hasPrefix("ZERO WIDTH") }
-        guard !names.isEmpty else { return nil }
-        return names.joined(separator: " ").lowercased()
+        var words: [String] = []
+        for field in raw.components(separatedBy: "\\N{").dropFirst() {
+            let name = field.prefix { $0 != "}" }
+            if !name.isEmpty && !name.hasPrefix("ZERO WIDTH") { words.append(String(name)) }
+        }
+        return words.isEmpty ? nil : words.joined(separator: " ").lowercased()
     }
 }
 
@@ -244,11 +245,9 @@ enum CommandBarEmojiTileSize: String, CaseIterable, Identifiable {
                               verticalPadding: CGFloat = 16,
                               headerHeight: CGFloat = 0) -> CGFloat {
         guard itemCount > 0, columns > 0 else { return 0 }
-        let rows = (itemCount + columns - 1) / columns
-        return CGFloat(rows) * tileHeight
-            + CGFloat(max(0, rows - 1)) * rowSpacing
-            + verticalPadding
-            + headerHeight
+        let gaps = (itemCount - 1) / columns
+        let tiles = CGFloat(gaps + 1) * tileHeight
+        return tiles + CGFloat(gaps) * rowSpacing + verticalPadding + headerHeight
     }
 
     /// Where one grid step lands, pure so the tests can pin it. Rows sit in

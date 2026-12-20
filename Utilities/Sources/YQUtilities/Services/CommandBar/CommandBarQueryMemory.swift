@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 // Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
@@ -95,9 +96,11 @@ struct CommandBarQueryMemory: Equatable {
     /// Forgets one row everywhere, for the person who asks the bar to stop
     /// putting it first.
     mutating func forget(id: String) {
-        for (prefix, var forPrefix) in picks where forPrefix[id] != nil {
-            forPrefix.removeValue(forKey: id)
-            if forPrefix.isEmpty { picks.removeValue(forKey: prefix) } else { picks[prefix] = forPrefix }
+        picks = picks.compactMapValues { choices in
+            guard choices[id] != nil else { return choices }
+            var remaining = choices
+            remaining[id] = nil
+            return remaining.isEmpty ? nil : remaining
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import AppKit
 import Foundation
@@ -24,22 +25,24 @@ final class RadialNowPlayingService {
 
     func refresh(update: @escaping (RadialNowPlayingState) -> Void) {
         generation += 1
-        let requestedGeneration = generation
+        let token = generation
         state = .loading
         update(.loading)
-        bridge.fetch { [weak self] snapshot in
+        bridge.fetch { [weak self] result in
             DispatchQueue.main.async {
-                guard let self, self.generation == requestedGeneration else { return }
-                let nextState = snapshot.map(RadialNowPlayingState.playing) ?? .nothingPlaying
-                self.state = nextState
-                update(nextState)
-                guard let anchor = self.pendingPresentationAnchor else { return }
-                self.pendingPresentationAnchor = nil
-                if case let .playing(snapshot) = nextState {
-                    self.showCard(snapshot: snapshot, at: anchor)
-                }
+                self?.complete(result, generation: token, update: update)
             }
         }
+    }
+
+    private func complete(_ result: RadialNowPlayingSnapshot?, generation token: Int,
+                          update: (RadialNowPlayingState) -> Void) {
+        guard generation == token else { return }
+        state = result.map(RadialNowPlayingState.playing) ?? .nothingPlaying
+        update(state)
+        let anchor = pendingPresentationAnchor
+        pendingPresentationAnchor = nil
+        if let anchor, let result { showCard(snapshot: result, at: anchor) }
     }
 
     func presentDetails(at anchor: CGPoint) {
@@ -236,8 +239,8 @@ private struct RadialNowPlayingCard: View {
 enum RadialNowPlayingApplication {
     /// Keyed by player process, so a long session meets a new key with every
     /// player relaunch. Cleared when it grows, as the music page's own list is.
-    private static var icons: [String: NSImage] = [:]
-    private static var missingIcons = Set<String>()
+    // A cached miss is distinct from a player we have never looked up.
+    private static var icons: [String: NSImage?] = [:]
     private static let cacheLimit = 16
 
     static func runningApplication(for snapshot: RadialNowPlayingSnapshot) -> NSRunningApplication? {
@@ -269,27 +272,14 @@ enum RadialNowPlayingApplication {
         // A WebKit helper's identifier is shared by every WebKit app, so its
         // pid is part of the key.
         let key = (snapshot.appBundleIdentifier ?? "") + "|" + (snapshot.appPID.map(String.init) ?? "")
-        if let icon = icons[key] { return icon }
-        if missingIcons.contains(key) { return nil }
-        let icon: NSImage?
-        if let runningIcon = runningApplication(for: snapshot)?.icon {
-            icon = runningIcon
-        } else if let identifier = snapshot.appBundleIdentifier,
-                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
-            icon = NSWorkspace.shared.icon(forFile: url.path)
-        } else {
-            icon = nil
+        if let cached = icons[key] { return cached }
+        let workspace = NSWorkspace.shared
+        let resolved = runningApplication(for: snapshot)?.icon ?? snapshot.appBundleIdentifier.flatMap { id in
+            workspace.urlForApplication(withBundleIdentifier: id).map { workspace.icon(forFile: $0.path) }
         }
-        if icons.count + missingIcons.count >= cacheLimit {
-            icons.removeAll()
-            missingIcons.removeAll()
-        }
-        if let icon {
-            icons[key] = icon
-        } else {
-            missingIcons.insert(key)
-        }
-        return icon
+        if icons.count >= cacheLimit { icons.removeAll(keepingCapacity: true) }
+        icons.updateValue(resolved, forKey: key)
+        return resolved
     }
 
     /// The island and the radial card are non-activating panels, so YQUtilities

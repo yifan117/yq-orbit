@@ -124,6 +124,7 @@ struct MetricsTests {
             ("shelf", {
                 ShelfFeatureTests.run(suite)
                 OrbitShelfRefactorTests.run(suite)
+                OrbitShelvingRegressionTests.run(suite)
             }),
             ("overlays", { OverlayPanelTests.run(suite) }),
             ("updates", {
@@ -134,6 +135,7 @@ struct MetricsTests {
                 UpdateHighlightsTests.run(suite)
                 UpdateIntroFlowTests.run(suite)
                 ReleaseDigestTests.run(suite)
+                OrbitInstallerRegressionTests.run(suite)
             }),
             ("repository", { RepositoryFeatureTests.run(suite) }),
             ("screenshots", {
@@ -187,6 +189,8 @@ struct MetricsTests {
                 CommandBarSelectionTests.run(suite)
                 OrbitCommandsRegressionTests.run(suite)
                 OrbitCalculatorRegressionTests.run(suite)
+                OrbitLaunchingRegressionTests.run(suite)
+                OrbitPaletteRegressionTests.run(suite)
             }),
             ("transient-paste", { TransientPasteTests.run(suite) }),
             ("notch-music", { NotchMusicExtrasTests.run(suite) }),
@@ -237,6 +241,7 @@ struct MetricsTests {
                 OrbitMenusRegressionTests.run(suite)
                 OrbitPanelsRegressionTests.run(suite)
                 OrbitQuickRegressionTests.run(suite)
+                OrbitFilesRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
