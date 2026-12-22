@@ -164,3 +164,7 @@ checks in OrbitCore. Updated the build and test generator to use these files.
 The existing service integrations, other components and their notices remain.
 
 **20 December 2026 · YQ Software Solutions.** Added Discover, its original catalogue interface and illustration, shortcut management, host navigation and optional app controls. Existing feature settings and credits remain available.
+
+**23 December 2026 · YQ Software Solutions.** Pointed the daily agent price list
+download at this repository. Updated the development media probe to press the
+current tool buttons. Added a regression check for the price list address.

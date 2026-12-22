@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-23: fetch prices from this repository.
 
 import Foundation
 
@@ -8,7 +9,7 @@ import Foundation
 /// day while the AI section is on and the person keeps prices up to date. The
 /// request carries no usage and nothing from this Mac.
 enum AgentPriceSource {
-    static let remote = URL(string: "https://raw.githubusercontent.com/yqutilities/yqutilities-utils/main/Resources/agent-prices.json")!
+    static let remote = URL(string: "https://raw.githubusercontent.com/yifan117/yq-orbit/main/Utilities/Resources/agent-prices.json")!
     static let refreshInterval: TimeInterval = 86_400
     /// After a failed download, the next attempt waits this long.
     static let retryInterval: TimeInterval = 6 * 3_600

@@ -327,6 +327,7 @@ if (( TEST )); then
         Sources/YQUtilities/Services/Notch/NotchLockScreenSupport.swift
         Sources/YQUtilities/Services/AgentUsage/AgentUsageModels.swift
         Sources/YQUtilities/Services/AgentUsage/AgentPricing.swift
+        Sources/YQUtilities/Services/AgentUsage/AgentPriceSource.swift
         Sources/YQUtilities/Services/AgentUsage/AgentLogObject.swift
         Sources/YQUtilities/Services/AgentUsage/AgentLogParser.swift
         Sources/YQUtilities/Services/AgentUsage/Harness/AgentHarnessReader.swift

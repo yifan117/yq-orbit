@@ -12,6 +12,12 @@ enum OrbitUsageRegressionTests {
         let prior = AgentPricing.list
         defer { AgentPricing.install(prior) }
 
+        let source = AgentPriceSource.remote.absoluteString
+        let folder = "https://raw.githubusercontent.com/yifan117/yq-orbit/main/Utilities/"
+        suite.expect(source.hasPrefix(folder)
+                     && FileManager.default.fileExists(atPath: String(source.dropFirst(folder.count))),
+                     "the published price list comes from a file in this project's own repository")
+
         let model = "gpt-test"
         let rates = AgentPrice(input: 2, output: 8, cacheRead: 1, cacheWrite: 3, cacheWriteLong: 4,
             fastMultiplier: nil, ultrafast: AgentUltrafastPrice(promotionalMultiplier: 2, listMultiplier: 3,
