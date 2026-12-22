@@ -168,3 +168,5 @@ The existing service integrations, other components and their notices remain.
 **22 December 2026 · YQ Software Solutions.** Moved the Utilities About credit into a dedicated Legal notices sheet with the bundled GNU GPL and a summary of redistribution and warranty terms.
 
 **22 December 2026 · YQ Software Solutions.** Rebuilt indexed GIF frame validation, change detection, pixel packing and output buffering. Added deterministic frame checks. The existing C interface and vendored cgif library remain in place.
+
+**22 December 2026 · YQ Software Solutions.** Rebuilt the Bluetooth sleep session and separated macOS controller access. Added simulations for sleep, wake, manual changes, disabled features and relaunch recovery. Existing policy and preference keys are unchanged.
