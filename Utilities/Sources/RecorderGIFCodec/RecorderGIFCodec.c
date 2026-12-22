@@ -1,108 +1,119 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Rebuilt by YQ Software Solutions on 2026-12-22. Separate row spans, delta packing and cgif output.
 #include "include/RecorderGIFCodec.h"
 #include "vendor/cgif/cgif_raw.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct {
-    uint8_t *data;
-    size_t count, capacity, limit;
-} Sink;
+    uint8_t *storage;
+    size_t used, allocated, maximum;
+} Output;
 
-static int writeBytes(void *context, const uint8_t *bytes, size_t count) {
-    Sink *sink = context;
-    if (count > sink->limit - sink->count) return 1;
-    size_t needed = sink->count + count;
-    if (needed > sink->capacity) {
-        size_t capacity = sink->capacity ? sink->capacity : 4096;
-        while (capacity < needed) {
-            capacity = capacity > sink->limit / 2 ? sink->limit : capacity * 2;
-        }
-        void *data = realloc(sink->data, capacity);
-        if (!data) return 1;
-        sink->data = data;
-        sink->capacity = capacity;
+// cgif emits a few small headers followed by one large raster and a trailer.
+// Round up to leave space for the trailer without doubling the raster allocation.
+static int append(void *opaque, const uint8_t *chunk, size_t size) {
+    Output *out = opaque;
+    if (!size) return 0;
+    if (size > out->maximum - out->used) return 1;
+    size_t end = out->used + size;
+    if (end > out->allocated) {
+        size_t reserve = (end + 4096) & ~(size_t)4095;
+        if (reserve > out->maximum) reserve = out->maximum;
+        uint8_t *buffer = realloc(out->storage, reserve);
+        if (!buffer) return 1;
+        out->allocated = reserve;
+        out->storage = buffer;
     }
-    memcpy(sink->data + sink->count, bytes, count);
-    sink->count = needed;
+    memcpy(&out->storage[out->used], chunk, size);
+    out->used = end;
     return 0;
 }
 
-uint8_t *RecorderGIFCodecEncode(const uint8_t *pixels, const uint8_t *previous,
-    size_t pixelCount, uint32_t width, uint32_t height,
-    const uint8_t *palette, size_t paletteBytes, size_t *outputLength) {
-    if (!outputLength) return NULL;
-    *outputLength = 0;
-    if (!pixels || !palette || !width || !height || width > 65535 || height > 65535
-        || (uint64_t)width * height != pixelCount || pixelCount > 67108864
-        || paletteBytes < 6 || paletteBytes > 768 || paletteBytes % 3) return NULL;
-    uint32_t colors = (uint32_t)(paletteBytes / 3);
-    // GIF tables are powers of two. Reserve their last entry for unchanged
-    // pixels, without making a screen recording with few colors carry a
-    // 256-entry palette and an eight-bit minimum LZW code on every change.
-    uint16_t entries = 4;
-    while (entries <= colors && entries < 256) entries *= 2;
-    const uint8_t transparent = (uint8_t)(entries - 1);
-    uint32_t left = 0, top = 0, right = width - 1, bottom = height - 1;
-    if (previous) {
-        left = width;
-        top = height;
-        right = bottom = 0;
+// Combine the changed spans across rows. The right and bottom bounds are exclusive.
+static void crop(CGIFRaw_FrameConfig *region, const uint8_t *image, const uint8_t *base) {
+    size_t stride = region->width;
+    size_t start = stride, end = 0, first = region->height, stop = 0;
+    for (size_t row = 0; row < region->height; ++row, image += stride, base += stride) {
+        if (memcmp(image, base, stride) == 0) continue;
+        if (!stop) first = row;
+        stop = row + 1;
+        size_t x = 0;
+        while (x < start && image[x] == base[x]) ++x;
+        start = x;
+        x = stride;
+        while (x > end && image[x-1] == base[x-1]) --x;
+        end = x;
     }
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t *row = pixels + (size_t)y * width;
-        const uint8_t *old = previous ? previous + (size_t)y * width : NULL;
-        for (uint32_t x = 0; x < width; ++x) {
-            if (row[x] >= colors || row[x] == transparent) return NULL;
-            if (old && row[x] != old[x]) {
-                if (x < left) left = x;
-                if (x > right) right = x;
-                if (y < top) top = y;
-                bottom = y;
-            }
+    // A no-op still needs a time slot in the output animation.
+    region->left = stop ? (uint16_t)start : 0;
+    region->top = stop ? (uint16_t)first : 0;
+    region->width = stop ? (uint16_t)(end - start) : 1;
+    region->height = stop ? (uint16_t)(stop - first) : 1;
+}
+
+static void pack(CGIFRaw_FrameConfig *region, size_t stride, const uint8_t *image,
+                 const uint8_t *base) {
+    uint8_t *dest = region->pImageData;
+    size_t offset = region->top * stride + region->left;
+    for (size_t row = 0; row < region->height; ++row, offset += stride) {
+        for (size_t i = offset; i < offset + region->width; ++i) {
+            *dest++ = image[i] == base[i] ? region->transIndex : image[i];
         }
     }
-    // An identical frame is a transparent 1x1 update, retaining its delay.
-    if (left == width) left = top = right = bottom = 0;
-    uint32_t rectWidth = right - left + 1, rectHeight = bottom - top + 1;
-    uint8_t *rectangle = malloc((size_t)rectWidth * rectHeight);
-    if (!rectangle) return NULL;
-    for (uint32_t y = top; y <= bottom; ++y) {
-        const uint8_t *row = pixels + (size_t)y * width;
-        const uint8_t *old = previous ? previous + (size_t)y * width : NULL;
-        for (uint32_t x = left; x <= right; ++x) {
-            rectangle[(size_t)(y - top) * rectWidth + x - left] =
-                old && row[x] == old[x] ? transparent : row[x];
-        }
+}
+
+static bool emit(CGIFRaw_Config *screen, CGIFRaw_FrameConfig *region) {
+    CGIFRaw *stream = cgif_raw_newgif(screen);
+    if (!stream) return false;
+    cgif_result result = cgif_raw_addframe(stream, region);
+    // Close releases the stream even when compression or an output write failed.
+    return cgif_raw_close(stream) == CGIF_OK && result == CGIF_OK;
+}
+
+uint8_t *RecorderGIFCodecEncode(const uint8_t *image, const uint8_t *base,
+                              size_t count, uint32_t columns, uint32_t rows,
+                              const uint8_t *rgb, size_t bytes, size_t *length) {
+    if (!length) return NULL;
+    *length = 0;
+    if (!rgb || !image || !count || count > 64u * 1024 * 1024) return NULL;
+    if (columns > UINT16_MAX || rows > UINT16_MAX || columns * rows != count) return NULL;
+    uint8_t table[256 * 3] = {0};
+    if (bytes % 3 || bytes < 6 || bytes > sizeof table) return NULL;
+    size_t opaque = bytes / 3;
+    if (opaque == 256) opaque = 255;
+    for (size_t i = 0; i < count; ++i) {
+        if (image[i] >= opaque) return NULL;
     }
-    uint8_t table[768] = {0};
-    memcpy(table, palette, paletteBytes);
-    // Even incompressible GIF LZW data fits comfortably within this bound.
-    Sink sink = { .limit = pixelCount * 3 + 4096 };
-    CGIFRaw_Config config = {0};
-    config.pWriteFn = writeBytes;
-    config.pContext = &sink;
-    config.pGCT = table;
-    config.width = (uint16_t)width;
-    config.height = (uint16_t)height;
-    config.sizeGCT = entries;
-    config.attrFlags = CGIF_RAW_ATTR_IS_ANIMATED | CGIF_RAW_ATTR_NO_LOOP;
-    CGIFRaw *gif = cgif_raw_newgif(&config);
-    if (!gif) { free(rectangle); free(sink.data); return NULL; }
-    CGIFRaw_FrameConfig frame = {0};
-    frame.pImageData = rectangle;
-    frame.width = (uint16_t)rectWidth;
-    frame.height = (uint16_t)rectHeight;
-    frame.left = (uint16_t)left;
-    frame.top = (uint16_t)top;
-    frame.disposalMethod = DISPOSAL_METHOD_LEAVE;
-    frame.transIndex = transparent;
-    frame.attrFlags = CGIF_RAW_FRAME_ATTR_HAS_TRANS;
-    int result = cgif_raw_addframe(gif, &frame);
-    int closed = cgif_raw_close(gif);
-    free(rectangle);
-    if (result != CGIF_OK || closed != CGIF_OK) { free(sink.data); return NULL; }
-    *outputLength = sink.count;
-    return sink.data;
+    memcpy(table, rgb, bytes);
+    uint16_t slots = 4;
+    while (slots < opaque + 1) slots <<= 1;
+
+    Output output = { .maximum = 4096 + 3 * count };
+    CGIFRaw_Config screen = {
+        .width = (uint16_t)columns, .height = (uint16_t)rows,
+        .pGCT = table, .sizeGCT = slots,
+        .pContext = &output, .pWriteFn = append,
+        .attrFlags = CGIF_RAW_ATTR_NO_LOOP | CGIF_RAW_ATTR_IS_ANIMATED
+    };
+    CGIFRaw_FrameConfig region = {
+        .width = screen.width, .height = screen.height,
+        .attrFlags = CGIF_RAW_FRAME_ATTR_HAS_TRANS,
+        .transIndex = (uint8_t)(slots - 1), .disposalMethod = DISPOSAL_METHOD_LEAVE
+    };
+    if (base) crop(&region, image, base);
+    region.pImageData = malloc((size_t)region.width * region.height);
+    if (!region.pImageData) return NULL;
+    if (base) pack(&region, columns, image, base);
+    else memcpy(region.pImageData, image, count);
+    bool success = emit(&screen, &region);
+    free(region.pImageData);
+    if (success) {
+        *length = output.used;
+        return output.storage;
+    }
+    free(output.storage);
+    return NULL;
 }
