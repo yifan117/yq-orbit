@@ -1,290 +1,222 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Rebuilt by YQ Software Solutions on 2026-12-22. Group Dock preferences by feature.
 
 import SwiftUI
 
-/// The Dock page: Dock Preview, Dock clicks and the window previews Dock
-/// Preview shares with the switcher.
 struct DockSettings: View {
     @ObservedObject private var l10n = L10n.shared
-    @ObservedObject private var features = FeatureRuntime.shared
-    @ObservedObject private var permissions = Permissions.shared
-    @ObservedObject private var dockPreview = DockPreviewService.shared
-    @AppStorage(DefaultsKey.dockPreviewEnabled) private var dockPreviewEnabled = false
-    @AppStorage(DefaultsKey.dockPreviewAppScope) private var dockPreviewAppScope = DockPreviewAppFilter.Scope.all
-    @AppStorage(DefaultsKey.dockPreviewCurrentSpaceOnly) private var dockPreviewCurrentSpaceOnly = false
-    @AppStorage(DefaultsKey.dockPreviewBackgroundOpacity) private var dockPreviewBackgroundOpacity = 1.0
-    @AppStorage(DefaultsKey.liquidGlassEnabled) private var liquidGlassEnabled = false
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage(DefaultsKey.dockPreviewOpenDelay) private var dockPreviewOpenDelay = DockPreviewSupport.defaultOpenDelayMilliseconds
-    @AppStorage(DefaultsKey.dockPreviewQuitAppOnClose) private var dockPreviewQuitAppOnClose = false
-    @AppStorage(DefaultsKey.dockPreviewOrderByCreation) private var dockPreviewOrderByCreation = false
-    @AppStorage(DefaultsKey.dockPreviewKeepDockVisible) private var dockPreviewKeepDockVisible = false
-    @State private var dockPreviewMoreOptionsExpanded = false
-    @AppStorage(DefaultsKey.dockClickMinimize) private var dockClickMinimize = false
-    @AppStorage(DefaultsKey.dockClickHide) private var dockClickHide = false
-    @AppStorage(DefaultsKey.dockClickCycleWindows) private var dockClickCycleWindows = false
-    @AppStorage(DefaultsKey.spacesOrderEnabled) private var spacesOrderEnabled = false
-
-    private var pages: SettingsPageStrings { FeatureStrings.settingsPages(l10n.language) }
-    private var dockPreviewEngaged: Bool { dockPreviewEnabled && AppFeature.dockPreview.isAvailable }
+    @ObservedObject private var availability = FeatureRuntime.shared
+    @ObservedObject private var grants = Permissions.shared
+    @AppStorage(DefaultsKey.dockPreviewEnabled) private var previews = false
+    @AppStorage(DefaultsKey.spacesOrderEnabled) private var pinSpaces = false
 
     var body: some View {
+        let copy = FeatureStrings.settingsPages(l10n.language)
+        let hasPreview = AppFeature.dockPreview.isAvailable
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(pages.dockTitle).font(.title2.bold())
-                    Text(pages.dockDescription)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Text(copy.dockTitle).font(.title2.bold())
+                    Text(copy.dockDescription).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if AppFeature.dockPreview.isAvailable {
-                    dockPreviewCard
+                if hasPreview {
+                    DockHoverOptions(enabled: $previews)
                         .settingsSectionAnchor(.dock, cornerRadius: 16)
                 }
-                // Clicking a Dock icon is its own installable feature in the
-                // hub, so it gets its own card here.
                 if AppFeature.dockClick.isAvailable {
-                    dockClickCard
-                        .settingsSectionAnchor(.dockClick, cornerRadius: 16)
+                    DockClickOptions().settingsSectionAnchor(.dockClick, cornerRadius: 16)
                 }
                 if AppFeature.spacesOrder.isAvailable {
-                    spacesOrderCard
-                        .settingsSectionAnchor(.spacesOrder, cornerRadius: 16)
+                    SettingsCard {
+                        dockSwitch($pinSpaces, AppFeature.spacesOrder.symbolName,
+                                   l10n.s.spacesOrderName, l10n.s.spacesOrderCaption) {
+                            SpacesOrderHold.shared.syncWithPreferences()
+                        }
+                    }
+                    .settingsSectionAnchor(.spacesOrder, cornerRadius: 16)
                 }
-                if AppFeature.dockPreview.isAvailable {
+                if hasPreview {
                     WindowPreviewsCard(sizeKey: DefaultsKey.previewSize,
                                        excludedAppsKey: DefaultsKey.windowPreviewExcludedApps)
                 }
-                if needsAccessibility, !permissions.accessibility {
-                    SettingsCard(title: l10n.s.permissionRequired) {
-                        PermissionRow(kind: .accessibility)
-                    }
+                if !grants.accessibility && FeatureVisibilitySupport.isPermissionNeeded(
+                    on: .dock, activeFeatures: AppFeature.activeFeatures(using: .accessibility)) {
+                    SettingsCard(title: l10n.s.permissionRequired) { PermissionRow(kind: .accessibility) }
                 }
-                if dockPreviewEngaged, !permissions.screenRecording {
-                    SettingsCard {
-                        PermissionRow(kind: .screenRecording)
-                    }
+                if hasPreview && previews && !grants.screenRecording {
+                    SettingsCard { PermissionRow(kind: .screenRecording) }
                 }
             }
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
-            .padding(22)
+            .frame(maxWidth: 760).frame(maxWidth: .infinity).padding(22)
         }
         .toggleStyle(.switch)
     }
+}
 
-    private var dockPreviewCard: some View {
-        SettingsCard(title: l10n.s.dockPreviewName) {
-            SettingsRow(symbol: "dock.rectangle", title: l10n.s.dockPreviewEnable, caption: dockPreviewCaption) {
-                Toggle(l10n.s.dockPreviewEnable, isOn: $dockPreviewEnabled)
-                    .labelsHidden()
-                    .onChange(of: dockPreviewEnabled) { _, _ in
-                        DockPreviewService.shared.syncWithPreferences()
-                    }
+// Observe the persisted value so changes from a settings import also reach the service.
+@MainActor
+private func dockSwitch(_ selection: Binding<Bool>, _ icon: String, _ title: String,
+                        _ detail: String, unavailable: Bool = false,
+                        changed: @escaping () -> Void = {}) -> some View {
+    SettingsRow(symbol: icon, title: title, caption: detail) {
+        Toggle(title, isOn: selection)
+            .labelsHidden()
+            .disabled(unavailable)
+            .onChange(of: selection.wrappedValue) { changed() }
+    }
+}
+
+private struct DockClickOptions: View {
+    @ObservedObject private var l10n = L10n.shared
+    @AppStorage(DefaultsKey.dockClickHide) private var hide = false
+    @AppStorage(DefaultsKey.dockClickMinimize) private var minimise = false
+    @AppStorage(DefaultsKey.dockClickCycleWindows) private var cycle = false
+
+    var body: some View {
+        let text = l10n.s
+        SettingsCard(title: FeatureStrings.hub(l10n.language).titleDockClick) {
+            dockSwitch($minimise, "dock.arrow.down.rectangle", text.dockClickMinimize, text.dockClickMinimizeCaption) {
+                if minimise { hide = false }
+                sync()
             }
-            if dockPreviewEnabled {
-                dockPreviewAppRules
-                SettingsRow(symbol: "rectangle.3.group", title: l10n.s.switcherCurrentSpaceOnly,
-                            caption: l10n.s.dockPreviewCurrentSpaceOnlyCaption) {
-                    Toggle(l10n.s.switcherCurrentSpaceOnly, isOn: $dockPreviewCurrentSpaceOnly)
-                        .labelsHidden()
-                        .onChange(of: dockPreviewCurrentSpaceOnly) { _, _ in
-                            DockPreviewService.shared.syncWithPreferences()
-                        }
-                }
-                SettingsRow(symbol: "timer", title: l10n.s.dockPreviewOpenDelay,
-                            caption: l10n.s.dockPreviewOpenDelayCaption) {
-                    HStack(spacing: 6) {
-                        TextField("", value: dockPreviewOpenDelayBinding,
-                                  formatter: Self.dockPreviewOpenDelayFormatter)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 64)
-                        Stepper("", value: dockPreviewOpenDelayBinding,
-                                in: DockPreviewSupport.openDelayMillisecondsRange,
-                                step: 50)
-                            .labelsHidden()
-                        Text(verbatim: "ms")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                SettingsRow(symbol: "circle.lefthalf.filled", title: l10n.s.dockPreviewBackgroundOpacity,
-                            caption: dockPreviewBackgroundIsGlass
-                                ? l10n.s.dockPreviewBackgroundOpacityGlassCaption
-                                : l10n.s.dockPreviewBackgroundOpacityCaption) {
-                    HStack(spacing: 8) {
-                        Slider(value: dockPreviewBackgroundOpacityBinding,
-                               in: DockPreviewSupport.backgroundOpacityRange,
-                               step: 0.05)
-                            .frame(width: 140)
-                        Text("\(dockPreviewBackgroundOpacityPercent)%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                    .disabled(dockPreviewBackgroundIsGlass)
-                }
-                SettingsRow(symbol: "xmark.circle", title: l10n.s.dockPreviewQuitAppOnClose,
-                            caption: l10n.s.dockPreviewQuitAppOnCloseCaption) {
-                    Toggle(l10n.s.dockPreviewQuitAppOnClose, isOn: $dockPreviewQuitAppOnClose).labelsHidden()
-                }
-                DisclosureGroup(isExpanded: $dockPreviewMoreOptionsExpanded) {
-                    SettingsRow(symbol: "dock.rectangle", title: l10n.s.dockPreviewKeepDockVisible,
-                                caption: l10n.s.dockPreviewKeepDockVisibleCaption) {
-                        Toggle(l10n.s.dockPreviewKeepDockVisible, isOn: $dockPreviewKeepDockVisible)
-                            .labelsHidden()
-                            .disabled(!DockAutohideHold.isSupported && !dockPreviewKeepDockVisible)
-                            .onChange(of: dockPreviewKeepDockVisible) { _, _ in
-                                dockPreview.syncWithPreferences()
-                            }
-                    }
-                    .padding(.top, 6)
-                    SettingsRow(symbol: "clock.arrow.circlepath", title: l10n.s.dockPreviewOrderByCreation,
-                                caption: l10n.s.dockPreviewOrderByCreationCaption) {
-                        Toggle(l10n.s.dockPreviewOrderByCreation, isOn: $dockPreviewOrderByCreation).labelsHidden()
-                    }
+            dockSwitch($hide, "eye.slash", text.dockClickHide, text.dockClickHideCaption) {
+                if hide { minimise = false }
+                sync()
+            }
+            dockSwitch($cycle, "arrow.triangle.2.circlepath", text.dockClickCycleWindows,
+                       text.dockClickCycleWindowsCaption, changed: sync)
+        }
+    }
+
+    private func sync() { DockClickService.shared.syncWithPreferences() }
+}
+
+private struct DockHoverOptions: View {
+    @Binding var enabled: Bool
+    @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var grants = Permissions.shared
+    @ObservedObject private var service = DockPreviewService.shared
+    @AppStorage(DefaultsKey.dockPreviewCurrentSpaceOnly) private var local = false
+    @AppStorage(DefaultsKey.dockPreviewQuitAppOnClose) private var quit = false
+    @AppStorage(DefaultsKey.dockPreviewKeepDockVisible) private var hold = false
+    @AppStorage(DefaultsKey.dockPreviewOrderByCreation) private var chronological = false
+    @State private var expanded = false
+
+    var body: some View {
+        let text = l10n.s
+        SettingsCard(title: text.dockPreviewName) {
+            dockSwitch($enabled, "dock.rectangle", text.dockPreviewEnable, caption, changed: sync)
+            if enabled {
+                DockAppSelection(service: service)
+                dockSwitch($local, "rectangle.3.group", text.switcherCurrentSpaceOnly,
+                           text.dockPreviewCurrentSpaceOnlyCaption, changed: sync)
+                DockPreviewAppearance()
+                dockSwitch($quit, "xmark.circle", text.dockPreviewQuitAppOnClose, text.dockPreviewQuitAppOnCloseCaption)
+                DisclosureGroup(isExpanded: $expanded) {
+                    dockSwitch($hold, "dock.rectangle", text.dockPreviewKeepDockVisible,
+                               text.dockPreviewKeepDockVisibleCaption,
+                               unavailable: !hold && !DockAutohideHold.isSupported, changed: sync)
+                        .padding(.top, 6)
+                    dockSwitch($chronological, "clock.arrow.circlepath", text.dockPreviewOrderByCreation,
+                               text.dockPreviewOrderByCreationCaption)
                 } label: {
-                    Text(FeatureStrings.recorder(l10n.language).moreOptions)
-                        .font(.subheadline.weight(.medium))
+                    Text(FeatureStrings.recorder(l10n.language).moreOptions).font(.subheadline.weight(.medium))
                 }
             }
         }
     }
 
-    @ViewBuilder
-    private var dockPreviewAppRules: some View {
-        let labels = FeatureStrings.quitProtection(l10n.language)
-        let previews = FeatureStrings.windowPreviewExclusions(l10n.language)
-        SettingsRow(symbol: "app.dashed", title: labels.appScope) {
-            Picker(labels.appScope, selection: Binding(
-                get: { dockPreviewAppScope },
-                set: { scope in
-                    dockPreviewAppScope = scope
-                    dockPreview.syncWithPreferences()
-                }
-            )) {
-                Text(labels.allApps).tag(DockPreviewAppFilter.Scope.all)
-                Text(labels.selectedOnly).tag(DockPreviewAppFilter.Scope.selectedOnly)
-                Text(labels.allExceptSelected).tag(DockPreviewAppFilter.Scope.allExceptSelected)
-            }
-            .labelsHidden()
-            .fixedSize()
+    private func sync() { service.syncWithPreferences() }
+
+    private var caption: String {
+        let text = l10n.s
+        if enabled {
+            if !grants.accessibility { return "\(text.permissionRequired): \(text.permissionAccessibility)" }
+            if !grants.screenRecording { return "\(text.permissionRequired): \(text.permissionScreenRecording)" }
+            if case .dockUnavailable = service.blockedReason { return text.dockPreviewDockUnavailable }
         }
-        if dockPreviewAppScope != .all {
-            let apps = Array(dockPreview.appFilter.bundleIDs)
-            AppBundleList(title: labels.exceptions,
-                          caption: previews.dockAppScopeCaption,
-                          addTitle: previews.addButton,
-                          removeLabel: previews.removeButton,
-                          bundleIDs: apps,
-                          reachesEveryApp: true,
-                          onAdd: { selectPreviewApp($0, selected: true) },
-                          onRemove: { selectPreviewApp($0, selected: false) })
+        return text.dockPreviewEnableCaption
+    }
+}
+
+private struct DockAppSelection: View {
+    @ObservedObject var service: DockPreviewService
+    @ObservedObject private var l10n = L10n.shared
+    @AppStorage(DefaultsKey.dockPreviewAppScope) private var scope = DockPreviewAppFilter.Scope.all
+
+    private var selection: Binding<DockPreviewAppFilter.Scope> {
+        Binding(get: { scope }, set: { scope = $0; service.syncWithPreferences() })
+    }
+
+    var body: some View {
+        let names = FeatureStrings.quitProtection(l10n.language)
+        let copy = FeatureStrings.windowPreviewExclusions(l10n.language)
+        SettingsRow(symbol: "app.dashed", title: names.appScope) {
+            Picker(names.appScope, selection: selection) {
+                Text(names.allApps).tag(DockPreviewAppFilter.Scope.all)
+                Text(names.selectedOnly).tag(DockPreviewAppFilter.Scope.selectedOnly)
+                Text(names.allExceptSelected).tag(DockPreviewAppFilter.Scope.allExceptSelected)
+            }.labelsHidden().fixedSize()
+        }
+        if scope != .all {
+            AppBundleList(title: names.exceptions, caption: copy.dockAppScopeCaption,
+                          addTitle: copy.addButton, removeLabel: copy.removeButton,
+                          bundleIDs: Array(service.appFilter.bundleIDs), reachesEveryApp: true,
+                          onAdd: { update($0, true) }, onRemove: { update($0, false) })
                 .padding(.leading, settingsRowTextInset)
         }
     }
 
-    private func selectPreviewApp(_ bundleID: String, selected: Bool) {
-        DockPreviewAppFilter.setSelected(selected, bundleID: bundleID)
-        dockPreview.syncWithPreferences()
+    private func update(_ id: String, _ included: Bool) {
+        DockPreviewAppFilter.setSelected(included, bundleID: id)
+        service.syncWithPreferences()
     }
+}
 
-    private var dockClickCard: some View {
-        SettingsCard(title: FeatureStrings.hub(l10n.language).titleDockClick) {
-            SettingsRow(symbol: "dock.arrow.down.rectangle", title: l10n.s.dockClickMinimize,
-                        caption: l10n.s.dockClickMinimizeCaption) {
-                Toggle(l10n.s.dockClickMinimize, isOn: $dockClickMinimize)
-                    .labelsHidden()
-                    .onChange(of: dockClickMinimize) { _, enabled in
-                        if enabled { dockClickHide = false }
-                        DockClickService.shared.syncWithPreferences()
-                    }
-            }
-            SettingsRow(symbol: "eye.slash", title: l10n.s.dockClickHide, caption: l10n.s.dockClickHideCaption) {
-                Toggle(l10n.s.dockClickHide, isOn: $dockClickHide)
-                    .labelsHidden()
-                    .onChange(of: dockClickHide) { _, enabled in
-                        if enabled { dockClickMinimize = false }
-                        DockClickService.shared.syncWithPreferences()
-                    }
-            }
-            SettingsRow(symbol: "arrow.triangle.2.circlepath", title: l10n.s.dockClickCycleWindows,
-                        caption: l10n.s.dockClickCycleWindowsCaption) {
-                Toggle(l10n.s.dockClickCycleWindows, isOn: $dockClickCycleWindows)
-                    .labelsHidden()
-                    .onChange(of: dockClickCycleWindows) { _, _ in
-                        DockClickService.shared.syncWithPreferences()
-                    }
-            }
-        }
-    }
+private struct DockPreviewAppearance: View {
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(DefaultsKey.liquidGlassEnabled) private var glass = false
+    @AppStorage(DefaultsKey.dockPreviewBackgroundOpacity) private var alpha = 1.0
+    @AppStorage(DefaultsKey.dockPreviewOpenDelay) private var delay = DockPreviewSupport.defaultOpenDelayMilliseconds
 
-    private var spacesOrderCard: some View {
-        SettingsCard {
-            SettingsRow(symbol: AppFeature.spacesOrder.symbolName, title: l10n.s.spacesOrderName,
-                        caption: l10n.s.spacesOrderCaption) {
-                Toggle(l10n.s.spacesOrderName, isOn: $spacesOrderEnabled)
-                    .labelsHidden()
-                    .onChange(of: spacesOrderEnabled) { _, _ in
-                        SpacesOrderHold.shared.syncWithPreferences()
-                    }
-            }
-        }
-    }
-
-    // MARK: - State
-
-    /// Dock Preview and every Dock click action work through Accessibility;
-    /// the catalog knows which of them are on right now.
-    private var needsAccessibility: Bool {
-        FeatureVisibilitySupport.isPermissionNeeded(
-            on: .dock, activeFeatures: AppFeature.activeFeatures(using: .accessibility))
-    }
-
-    private var dockPreviewCaption: String {
-        guard dockPreviewEnabled else { return l10n.s.dockPreviewEnableCaption }
-        if !permissions.accessibility { return "\(l10n.s.permissionRequired): \(l10n.s.permissionAccessibility)" }
-        if !permissions.screenRecording { return "\(l10n.s.permissionRequired): \(l10n.s.permissionScreenRecording)" }
-        switch dockPreview.blockedReason {
-        case .dockUnavailable: return l10n.s.dockPreviewDockUnavailable
-        default:
-            return l10n.s.dockPreviewEnableCaption
-        }
-    }
-
-    /// The slider only fades the classic material. Liquid Glass takes its
-    /// transparency from System Settings, so the slider has nothing to change.
-    private var dockPreviewBackgroundIsGlass: Bool {
-        HUDBackdrop.drawsLiquidGlass(enabled: liquidGlassEnabled, reduceTransparency: reduceTransparency)
-    }
-
-    private var dockPreviewBackgroundOpacityBinding: Binding<Double> {
-        Binding(
-            get: { DockPreviewSupport.sanitizedBackgroundOpacity(dockPreviewBackgroundOpacity) },
-            set: { dockPreviewBackgroundOpacity = DockPreviewSupport.sanitizedBackgroundOpacity($0) }
-        )
-    }
-
-    private var dockPreviewBackgroundOpacityPercent: Int {
-        Int((DockPreviewSupport.sanitizedBackgroundOpacity(dockPreviewBackgroundOpacity) * 100).rounded())
-    }
-
-    private var dockPreviewOpenDelayBinding: Binding<Int> {
-        Binding(
-            get: { DockPreviewSupport.sanitizedOpenDelay(milliseconds: dockPreviewOpenDelay) },
-            set: { dockPreviewOpenDelay = DockPreviewSupport.sanitizedOpenDelay(milliseconds: $0) }
-        )
-    }
-
-    /// Bounded here as well as in the binding: the field rejects an out-of-range
-    /// number as it is typed rather than silently snapping it afterwards.
-    private static let dockPreviewOpenDelayFormatter: NumberFormatter = {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .none
-        formatter.minimum = NSNumber(value: DockPreviewSupport.openDelayMillisecondsRange.lowerBound)
-        formatter.maximum = NSNumber(value: DockPreviewSupport.openDelayMillisecondsRange.upperBound)
-        formatter.usesGroupingSeparator = false
-        return formatter
+    private static let milliseconds: NumberFormatter = {
+        let limits = DockPreviewSupport.openDelayMillisecondsRange
+        let input = NumberFormatter()
+        input.usesGroupingSeparator = false
+        input.numberStyle = .none
+        input.minimum = NSNumber(value: limits.lowerBound)
+        input.maximum = NSNumber(value: limits.upperBound)
+        return input
     }()
+
+    private func normalised<T>(_ stored: Binding<T>, _ sanitise: @escaping (T) -> T) -> Binding<T> {
+        Binding(get: { sanitise(stored.wrappedValue) }, set: { stored.wrappedValue = sanitise($0) })
+    }
+
+    var body: some View {
+        let text = l10n.s
+        let interval = normalised($delay, DockPreviewSupport.sanitizedOpenDelay(milliseconds:))
+        let opacity = normalised($alpha, DockPreviewSupport.sanitizedBackgroundOpacity)
+        let systemMaterial = HUDBackdrop.drawsLiquidGlass(enabled: glass, reduceTransparency: reduceTransparency)
+        SettingsRow(symbol: "timer", title: text.dockPreviewOpenDelay, caption: text.dockPreviewOpenDelayCaption) {
+            HStack(spacing: 6) {
+                TextField("", value: interval, formatter: Self.milliseconds).textFieldStyle(.roundedBorder).frame(width: 64)
+                Stepper("", value: interval, in: DockPreviewSupport.openDelayMillisecondsRange, step: 50).labelsHidden()
+                Text(verbatim: "ms").foregroundStyle(.secondary)
+            }
+        }
+        SettingsRow(symbol: "circle.lefthalf.filled", title: text.dockPreviewBackgroundOpacity,
+                    caption: systemMaterial ? text.dockPreviewBackgroundOpacityGlassCaption : text.dockPreviewBackgroundOpacityCaption) {
+            HStack(spacing: 8) {
+                Slider(value: opacity, in: DockPreviewSupport.backgroundOpacityRange, step: 0.05).frame(width: 140)
+                Text("\(Int((100 * opacity.wrappedValue).rounded()))%")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(width: 44, alignment: .trailing)
+            }
+            .disabled(systemMaterial)
+        }
+    }
 }

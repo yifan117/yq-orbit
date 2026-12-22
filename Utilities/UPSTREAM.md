@@ -172,3 +172,5 @@ The existing service integrations, other components and their notices remain.
 **22 December 2026 · YQ Software Solutions.** Rebuilt the Bluetooth sleep session and separated macOS controller access. Added simulations for sleep, wake, manual changes, disabled features and relaunch recovery. Existing policy and preference keys are unchanged.
 
 **22 December 2026 · YQ Software Solutions.** Rebuilt the collapsed Shelf as a shared control for menu bar and top-centre placement. Retained the expanded view, item counts and explicit collapse behaviour.
+
+**22 December 2026 · YQ Software Solutions.** Rebuilt Dock settings around separate preview, appearance, application selection and click controls. Preserved the preference keys, feature gates, permission prompts and localised search labels.
