@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: unify motion sampling and verify panel ownership.
+// Modified by YQ Software Solutions on 2026-12-23: press the current tool buttons.
 
 #if YQUTILITIES_DEVELOPMENT
 import AppKit
@@ -80,10 +81,6 @@ enum NotchMediaPresentationProbe {
         return nil
     }
 
-    private static func picker(in view: NSView) -> NSSegmentedControl? {
-        first(view, children: { $0.subviews }) { ($0 as? NSSegmentedControl)?.segmentCount == 4 } as? NSSegmentedControl
-    }
-
     private static func button(_ title: String, in element: AnyObject) -> AnyObject? {
         first(element, children: { node in
             (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
@@ -100,15 +97,23 @@ enum NotchMediaPresentationProbe {
         return condition()
     }
 
-    private static func send(_ index: Int, to control: NSSegmentedControl) -> Bool {
-        control.selectedSegment = index
-        return control.sendAction(control.action, to: control.target)
-    }
-
+    /// The tool switcher is a row of buttons, each labelled with its tool.
     private static func select(_ tool: MediaTool, in window: NSWindow) -> Bool {
-        guard let control = window.contentView.flatMap(picker(in:)),
-              let index = MediaTool.allCases.firstIndex(of: tool) else { return false }
-        return send(index, to: control)
+        let strings = L10n.shared.s
+        let title: String
+        switch tool {
+        case .videoCompressor: title = strings.mediaToolVideo
+        case .gifMaker: title = strings.mediaToolGIF
+        case .imageCompressor: title = strings.mediaToolImage
+        case .textExtractor: title = strings.mediaToolText
+        }
+        // SwiftUI builds a new window's accessibility tree after its first request.
+        var control: AnyObject?
+        guard let view = window.contentView, settle({
+            control = button(title, in: view)
+            return control != nil
+        }) else { return false }
+        return control?.accessibilityPerformPress?() == true
     }
 
     private static func fields(in view: NSView) -> [NSTextField] {
@@ -212,14 +217,6 @@ enum NotchMediaPresentationProbe {
             show(window)
             return window
         }
-        // Request only this process's accessibility tree. No desktop input or
-        // Accessibility permission is needed to invoke the hosted SwiftUI actions.
-        let attribute = "AXEnhancedUserInterface"
-        let getter = NSSelectorFromString("accessibilityAttributeValue:")
-        let setter = NSSelectorFromString("accessibilitySetValue:forAttribute:")
-        let previous = NSApp.perform(getter, with: attribute)?.takeUnretainedValue() as? NSNumber ?? false
-        NSApp.perform(setter, with: true, with: attribute)
-        defer { NSApp.perform(setter, with: previous, with: attribute) }
         let exporting = window(owner, .imageCompressor, inputs)
         let editing = window(other, .textExtractor, [alternate])
         defer {
@@ -335,14 +332,10 @@ enum NotchMediaPresentationProbe {
     private static func checkTools(_ host: NotchWindowHost, model: Model, reduced: Bool) -> [String] {
         var failures: [String] = []
         for index in [3, 2, 1, 0, 2, 3] {
-            guard let control = host.panel.contentView.flatMap(picker(in:)) else {
-                failures.append("media picker was not mounted")
-                break
-            }
             let (resize, delivered) = capture(host) {
                 model.trace.removeAll()
                 model.backingTooSmall = false
-                return send(index, to: control)
+                return select(MediaTool.allCases[index], in: host.panel)
             }
             let target = model.size.height
             let count = resize.intermediate(to: target)
@@ -361,6 +354,10 @@ enum NotchMediaPresentationProbe {
     static func runAndExit() -> Never {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        // Request only this process's accessibility tree. No desktop input or
+        // Accessibility permission is needed to invoke the hosted SwiftUI actions.
+        app.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                    with: true, with: "AXEnhancedUserInterface")
         guard let screen = NSScreen.main else { print("MEDIA MOTION FAILED: no display"); exit(1) }
         let domain = "com.yqsoftware.utilities.tests.media-motion.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!
@@ -389,6 +386,7 @@ enum NotchMediaPresentationProbe {
                                           initialTool: .imageCompressor, workspace: peer)
             .defaultAppStorage(defaults)
         let peerWindow = NSWindow(contentViewController: NSHostingController(rootView: peerView))
+        peerWindow.setContentSize(CGSize(width: 640, height: 680))
         show(peerWindow)
         advance(0.1)
         failures += checkTools(host, model: model, reduced: reduceMotion)
@@ -399,16 +397,15 @@ enum NotchMediaPresentationProbe {
         if !matches(.imageCompressor, retainsImage: true) {
             failures.append("the other panel lost its image when the island changed tools")
         }
-        if let control = peerWindow.contentView.flatMap(picker(in:)) {
-            for tool in [MediaTool.textExtractor, .videoCompressor] {
-                _ = send(MediaTool.allCases.firstIndex(of: tool)!, to: control)
-                advance(0.1)
-                if !matches(tool, retainsImage: tool == .textExtractor) {
-                    failures.append("wrong input or output after switching to \(tool)")
-                }
+        for tool in [MediaTool.textExtractor, .videoCompressor] {
+            guard select(tool, in: peerWindow) else {
+                failures.append("second panel's tool picker unavailable")
+                break
             }
-        } else {
-            failures.append("second panel's tool picker unavailable")
+            advance(0.1)
+            if !matches(tool, retainsImage: tool == .textExtractor) {
+                failures.append("wrong input or output after switching to \(tool)")
+            }
         }
         if (try? Data(contentsOf: input)) != jpg { failures.append("tool switch changed the source image") }
         do { failures += try checkWorkspaceActions(jpeg: jpg, defaults: defaults) }
