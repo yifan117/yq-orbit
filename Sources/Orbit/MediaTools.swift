@@ -57,6 +57,12 @@ private struct LocalShell: NSViewRepresentable {
   func updateNSView(_ view: LocalProcessTerminalView, context: Context) {}
   static func dismantleNSView(_ view: LocalProcessTerminalView, coordinator: Delegate) {
     view.terminate()
+    // An interactive zsh ignores SIGTERM. SwiftTerm still owns the unreaped child
+    // while it reports running, so its process ID cannot have been reused.
+    Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(500))
+      if view.process.running, view.process.shellPid > 0 { kill(view.process.shellPid, SIGKILL) }
+    }
   }
 }
 
