@@ -164,3 +164,5 @@ checks in OrbitCore. Updated the build and test generator to use these files.
 The existing service integrations, other components and their notices remain.
 
 **20 December 2026 · YQ Software Solutions.** Added Discover, its original catalogue interface and illustration, shortcut management, host navigation and optional app controls. Existing feature settings and credits remain available.
+
+**22 December 2026 · YQ Software Solutions.** Moved the Utilities About credit into a dedicated Legal notices sheet with the bundled GNU GPL and a summary of redistribution and warranty terms.

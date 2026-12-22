@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-22. Show legal notices in a dedicated sheet.
 
 import AppKit
 import SwiftUI
@@ -835,6 +836,7 @@ struct UpdatesView: View {
 
 struct AboutSettings: View {
     @ObservedObject private var l10n = L10n.shared
+    @State private var showingLegalNotices = false
 
     var body: some View {
         Form {
@@ -845,6 +847,9 @@ struct AboutSettings: View {
             UpdatesView()
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showingLegalNotices) {
+            UtilitiesLegalNotices(language: l10n.language)
+        }
     }
 
     @ViewBuilder private var reviewButtons: some View {
@@ -889,12 +894,71 @@ struct AboutSettings: View {
                 VStack(spacing: 10) { reviewButtons }
             }
             Link(l10n.s.viewOnGitHub, destination: AppInfo.repositoryURL)
-            Text(AppInfo.copyright)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            Button(l10n.language.legalNoticesTitle) { showingLegalNotices = true }
+                .buttonStyle(.link)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 20)
+    }
+}
+
+private extension AppLanguage {
+    var legalNoticesTitle: String {
+        switch self {
+        case .enUS: return "Legal notices"
+        case .nl: return "Juridische informatie"
+        case .ptBR: return "Avisos legais"
+        case .tr: return "Yasal bildirimler"
+        case .ru: return "Правовая информация"
+        case .es: return "Avisos legales"
+        case .sk: return "Právne informácie"
+        case .cs: return "Právní informace"
+        case .de: return "Rechtliche Hinweise"
+        case .fr: return "Mentions légales"
+        case .it: return "Note legali"
+        case .ja: return "法的情報"
+        case .ko: return "법적 고지"
+        case .uk: return "Правова інформація"
+        case .zhHans: return "法律声明"
+        case .zhTW, .zhHK: return "法律聲明"
+        case .ca: return "Avisos legals"
+        }
+    }
+}
+
+private struct UtilitiesLegalNotices: View {
+    let language: AppLanguage
+    @Environment(\.dismiss) private var dismiss
+
+    private static let licence = Bundle.main
+        .url(forResource: "Orbit-Utilities-LICENSE", withExtension: "txt")
+        .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(language.legalNoticesTitle).font(.title2.bold())
+            Text(AppInfo.copyright + " and contributors")
+            Text("You may modify and redistribute Orbit Utilities under the GNU General Public License, version 3 or later. It comes without warranty to the extent permitted by law.")
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            if let licence = Self.licence {
+                ScrollView {
+                    Text(verbatim: licence)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                Link("Read the GNU GPL v3", destination: URL(string: "https://www.gnu.org/licenses/gpl-3.0.html")!)
+            }
+            HStack {
+                Spacer()
+                Button(FeatureStrings.feedback(language).done) { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 590, height: 440, alignment: .topLeading)
     }
 }
 
