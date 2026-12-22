@@ -49,6 +49,9 @@ enum Conversion {
       let generator = AVAssetImageGenerator(asset: movie)
       generator.appliesPreferredTrackTransform = true
       generator.maximumSize = CGSize(width: 640, height: 640)
+      // The default tolerance snaps to keyframes, which can freeze a short clip on one frame.
+      generator.requestedTimeToleranceBefore = .zero
+      generator.requestedTimeToleranceAfter = .zero
       guard
         let dest = CGImageDestinationCreateWithURL(
           target as CFURL, UTType.gif.identifier as CFString, frameCount, nil)
