@@ -33,3 +33,36 @@ service.disabledCache = [.links]
 service.hiddenCache = []
 precondition(service.search(query).isEmpty)
 print("Launcher search checks passed")
+
+// Check the same ranking rules through the production query normaliser.
+do {
+    typealias Memory = CommandBarQueryMemory
+    precondition(Memory.prefixes(of: "  Å B  ") == ["a", "a b"])
+    precondition(Memory.prefixes(of: "ABCDEFGHIJK LMNO").last == "abcdefghijk")
+    var session = Memory()
+    for i in 0..<100 {
+        session.record(query: "☀️ cafe", id: "old", step: i)
+    }
+    for i in 1...4 {
+        session.record(query: "☀️ CAFE", id: String(i), step: i + 100)
+    }
+    precondition(session.boost(query: "☀️ CAFÉ", id: "old") == 3)
+    precondition(session.boost(normalizedQuery: "☀️ c", id: "1") == 0)
+    precondition(session.boost(normalizedQuery: "☀️ c", id: "2") == 1)
+    let saved = session
+    session.forget(id: "old")
+    precondition(session.boost(query: "☀️", id: "old") == 0)
+    precondition(saved.boost(query: "☀️", id: "old") == 3)
+    session.clear()
+    precondition(session.isEmpty)
+
+    // Single-character keys isolate eviction of entire shortlists.
+    let keys = (0..<96).map { String(UnicodeScalar(0x4e00 + $0)!) }
+    for (index, key) in keys.enumerated() {
+        session.record(query: key, id: "choice", step: index)
+    }
+    for (index, key) in keys.enumerated() {
+        precondition(session.boost(query: key, id: "choice") == (index < 36 ? 0 : 1))
+    }
+}
+print("Session ranking checks passed")

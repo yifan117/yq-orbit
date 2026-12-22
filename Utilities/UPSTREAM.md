@@ -174,3 +174,5 @@ The existing service integrations, other components and their notices remain.
 **22 December 2026 · YQ Software Solutions.** Rebuilt the collapsed Shelf as a shared control for menu bar and top-centre placement. Retained the expanded view, item counts and explicit collapse behaviour.
 
 **22 December 2026 · YQ Software Solutions.** Rebuilt Dock settings around separate preview, appearance, application selection and click controls. Preserved the preference keys, feature gates, permission prompts and localised search labels.
+
+**22 December 2026 · YQ Software Solutions.** Rebuilt Command Bar session ranking from behaviour fixtures and comparison with the earlier implementation. Added checks for prefix matching, retention, forgetting and session limits. Persistent habits and the search normaliser are unchanged.

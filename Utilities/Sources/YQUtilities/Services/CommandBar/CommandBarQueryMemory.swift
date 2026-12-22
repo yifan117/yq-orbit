@@ -1,112 +1,76 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
-// Modified by YQ Software Solutions on 2026-12-20.
+// Copyright (C) 2026 YQ Software Solutions
+// 22 December 2026. Session ranking rebuilt from observable search behaviour.
 
-import Foundation
-
-/// What the bar noticed about this session: which row was chosen after which
-/// few letters, so typing those letters again lands on it.
-///
-/// Ranking by habit alone cannot answer this. Someone who opens one app all
-/// day can still walk past it after typing part of its name, because the habit
-/// is attached to the row and not to what they typed to reach it.
-///
-/// This small tie-breaker lives in memory. The stronger query habit ranking
-/// separately saves keyed digests, never the typed text, across app launches.
-///
-/// Pure, so what a prefix is and what one is worth are pinned by tests.
 struct CommandBarQueryMemory: Equatable {
-    /// Enough prefixes for a session's worth of typing, few enough that the
-    /// map never becomes something to think about.
-    static let queryLimit = 60
-    /// Two rows can honestly compete for the same letters. More than a handful
-    /// is not a memory, it is a list of everything.
-    static let idsPerQuery = 4
-    /// Past this, what was typed is a whole word and the ranking already knows
-    /// what to do with it.
     static let longestPrefix = 12
-
-    /// What one remembered choice is worth, at most.
-    ///
-    /// Deliberately only a tie-breaker. What the bar noticed can reorder rows
-    /// that match equally well, but cannot turn a weaker keyword match into a
-    /// better answer. A memory that could do that would make the list feel
-    /// stuck, which is the classic way learned ranking goes wrong.
     static let maximumBoost = 3
+    static let idsPerQuery = 4
+    static let queryLimit = 60
 
-    private struct Pick: Equatable {
-        var count: Int
-        /// When it was last chosen, counted in choices rather than seconds:
-        /// the memory only has to order its own entries, and a clock would
-        /// make the rules untestable for nothing.
-        var step: Int
+    private struct Choice: Equatable {
+        let id: String
+        let uses: Int
+        let step: Int
     }
 
-    private var picks: [String: [String: Pick]] = [:]
+    // Each shortlist is strongest first. Its order also breaks ties between
+    // otherwise equivalent results without relying on dictionary iteration.
+    private var lists: [String: [Choice]] = [:]
+    var isEmpty: Bool { lists.isEmpty }
 
-    init() {}
-
-    /// Every leading piece of what was typed, so choosing a row after three
-    /// letters also answers the first one and two. Folded the same way the
-    /// ranking folds, so memory and search agree about accents and case.
     static func prefixes(of query: String) -> [String] {
-        let text = CommandBarSearch.normalized(query).prefix(longestPrefix)
-        var growing = ""
-        var results: [String] = []
-        for character in text {
-            growing.append(character)
-            let prefix = growing.trimmingCharacters(in: .whitespaces)
-            if !prefix.isEmpty, results.last != prefix { results.append(prefix) }
+        var result: [String] = []
+        var partial = ""
+        for character in CommandBarSearch.normalized(query).prefix(longestPrefix) {
+            partial.append(character)
+            if !character.isWhitespace { result.append(partial) }
         }
-        return results
-    }
-
-    mutating func record(query: String, id: String, step: Int) {
-        for queryKey in Self.prefixes(of: query) {
-            var bucket = picks[queryKey] ?? [:]
-            let score = bucket[id]?.count ?? 0
-            bucket[id] = Pick(count: min(99, score + 1), step: step)
-            // Each insertion can displace at most one choice.
-            if bucket.count > Self.idsPerQuery, let victim = bucket.min(by: {
-                ($0.value.count, $0.value.step) < ($1.value.count, $1.value.step)
-            }) {
-                bucket[victim.key] = nil
-            }
-            picks[queryKey] = bucket
-        }
-        guard picks.count > Self.queryLimit else { return }
-        let dates = picks.map { (prefix: $0.key, last: $0.value.values.map(\.step).max() ?? 0) }
-        for item in dates.sorted(by: { $0.last < $1.last }).dropLast(Self.queryLimit) {
-            picks[item.prefix] = nil
-        }
+        return result
     }
 
     func boost(query: String, id: String) -> Int {
         boost(normalizedQuery: CommandBarSearch.normalized(query), id: id)
     }
 
-    /// The same answer for letters the caller has already folded, so a pass
-    /// over the pool folds the query once instead of once per row.
     func boost(normalizedQuery: String, id: String) -> Int {
-        guard !normalizedQuery.isEmpty, let pick = picks[normalizedQuery]?[id] else { return 0 }
-        return min(pick.count, 3) * (Self.maximumBoost / 3)
+        guard let match = lists[normalizedQuery]?.first(where: { $0.id == id }) else { return 0 }
+        return min(Self.maximumBoost, match.uses)
     }
 
-    /// Forgets one row everywhere, for the person who asks the bar to stop
-    /// putting it first.
+    mutating func record(query: String, id: String, step: Int) {
+        for prefix in Self.prefixes(of: query) {
+            var choices = lists[prefix] ?? []
+            var count = 0
+            if let index = choices.firstIndex(where: { $0.id == id }) {
+                count = choices.remove(at: index).uses
+            }
+            let update = Choice(id: id, uses: count + 1, step: step)
+            let position = choices.firstIndex { ($0.uses, $0.step) < (update.uses, update.step) }
+            choices.insert(update, at: position ?? choices.endIndex)
+            lists[prefix] = Array(choices.prefix(Self.idsPerQuery))
+        }
+        if lists.count > Self.queryLimit {
+            // Compute each prefix’s last surviving use once. Evict longer
+            // completions first when several prefixes share a timestamp.
+            let recency = lists.mapValues { $0.lazy.map(\.step).max() ?? Int.min }
+            let oldest = recency.sorted { lhs, rhs in
+                lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
+            }
+            for expired in oldest.prefix(lists.count - Self.queryLimit) {
+                lists[expired.key] = nil
+            }
+        }
+    }
+
     mutating func forget(id: String) {
-        picks = picks.compactMapValues { choices in
-            guard choices[id] != nil else { return choices }
-            var remaining = choices
-            remaining[id] = nil
+        lists = lists.compactMapValues { candidates in
+            let remaining = candidates.filter { $0.id != id }
             return remaining.isEmpty ? nil : remaining
         }
     }
 
-    mutating func clear() {
-        picks.removeAll()
-    }
-
-    var isEmpty: Bool { picks.isEmpty }
+    mutating func clear() { lists.removeAll() }
 }
