@@ -324,6 +324,11 @@ private enum SessionKey {
       alert.messageText = "Sign in again to continue"
       alert.informativeText = notice + " Reopen Orbit to sign in."
       alert.addButton(withTitle: "Quit Orbit")
+      // Access has ended. Keep the required quit decision in front of the notch.
+      (NSApp.delegate as? OrbitDelegate)?.prepareForModalWindow()
+      alert.window.level = .floating
+      alert.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+      NSApp.activate(ignoringOtherApps: true)
       alert.runModal()
       NSApp.terminate(nil)
     #endif

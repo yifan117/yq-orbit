@@ -39,10 +39,11 @@ struct Launcher: View {
           pick.directoryURL = URL(fileURLWithPath: "/Applications")
           pick.allowedContentTypes = [.applicationBundle]
           pick.allowsMultipleSelection = true
-          guard pick.runModal() == .OK else { return }
-          var list = apps
-          for url in pick.urls where !list.contains(url.path) { list.append(url.path) }
-          paths = (try? JSONEncoder().encode(list)) ?? paths
+          OrbitFilePanels.shared.present(pick, message: "Pin apps to Orbit Launcher") { pick in
+            var list = apps
+            for url in pick.urls where !list.contains(url.path) { list.append(url.path) }
+            paths = (try? JSONEncoder().encode(list)) ?? paths
+          }
         }.buttonStyle(Chip(selected: true)).frame(width: 160)
       }
       if !message.isEmpty { Text(message).foregroundStyle(secondaryInk) }

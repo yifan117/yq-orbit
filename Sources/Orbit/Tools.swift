@@ -148,7 +148,10 @@ struct ToolsView: View {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   var body: some View {
     VStack(spacing: 12) {
-      if let tool = current {
+      if let request = utilities.restartRequest, request.route != "audio",
+        current == nil || current == .utilities {
+        UtilitiesRestartNotice(utilities: utilities, request: request)
+      } else if let tool = current {
         HStack {
           Button {
             if detached {

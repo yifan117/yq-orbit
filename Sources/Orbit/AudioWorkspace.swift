@@ -326,9 +326,13 @@ struct OrbitAudioView: View {
           }
         }
         Divider()
-        Button { utilities.openAudio() } label: {
-          Label("Open audio workspace", systemImage: "waveform").frame(maxWidth: .infinity)
-        }.buttonStyle(Chip())
+        if let request = utilities.restartRequest, request.route == "audio" {
+          UtilitiesRestartNotice(utilities: utilities, request: request)
+        } else {
+          Button { utilities.openAudio() } label: {
+            Label("Open audio workspace", systemImage: "waveform").frame(maxWidth: .infinity)
+          }.buttonStyle(Chip())
+        }
         Text(utilities.bundle == nil ? "Per-app audio is available in the Utilities integration build." : "Control app volumes, effects, output groups and audio setups. Audio capture permission is requested there when needed.")
           .font(.caption2).foregroundStyle(secondaryInk)
         if !audio.message.isEmpty { Text(audio.message).font(.caption).foregroundStyle(peach).accessibilityAddTraits(.updatesFrequently) }

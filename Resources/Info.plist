@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Orbit</string>
 	<key>CFBundleGetInfoString</key>
-	<string>Orbit 0.2.13 Beta 23 (46) · Discover in Orbit Utilities</string>
+	<string>Orbit 0.2.13 Beta 23.1 (47) · A responsive notch</string>
 	<key>CFBundleIconFile</key>
 	<string>Orbit</string>
 	<key>CFBundleIdentifier</key>
@@ -28,7 +28,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.2.13</string>
 	<key>CFBundleVersion</key>
-	<string>46</string>
+	<string>47</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

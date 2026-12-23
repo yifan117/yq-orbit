@@ -161,7 +161,10 @@ final class OrbitPanel: NSPanel {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     OrbitUpdates.shared.prepareForUpdateWindow = { [weak self] in
-      self?.prepareForUpdateWindow()
+      self?.prepareForModalWindow()
+    }
+    OrbitUpdates.shared.reportBlockedCheck = { [weak self] in
+      self?.desktop.show("arrow.triangle.2.circlepath", "Update check busy. Try again in a moment.")
     }
     OrbitUpdates.shared.start()
     drawer.level = .statusBar
@@ -345,6 +348,7 @@ final class OrbitPanel: NSPanel {
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    if focusModalWindow() { return true }
     closeDrawer()
     pinnedIsland = true
     if !state.expanded { state.prepareFirstOpen(hasCompanion: OrbitUtilities.shared.bundle != nil) }
@@ -426,6 +430,9 @@ final class OrbitPanel: NSPanel {
         width: state.panelSize.width, height: state.panelSize.height + geometry.height)
       frame.origin = NSPoint(x: geometry.center - frame.width / 2, y: geometry.top - frame.height)
     }
+    // Only the compact header may receive clicks during a required system prompt.
+    // Its sole action in that case is to bring the prompt back to the front.
+    notch.worksWhenModal = !state.panelMounted
     if !state.panelMounted { rearmHoverIfOutside() }
     if notch.frame != frame { notch.setFrame(frame, display: true) }
     desktop.updateMask()
@@ -566,8 +573,15 @@ final class OrbitPanel: NSPanel {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
   }
 
+  private func focusModalWindow() -> Bool {
+    guard let modal = NSApp.modalWindow else { return false }
+    NSApp.activate(ignoringOtherApps: true)
+    modal.makeKeyAndOrderFront(nil)
+    return true
+  }
+
   func toggleIsland() {
-    guard NSApp.modalWindow == nil else { return }
+    if focusModalWindow() { return }
     pendingOpen?.cancel()
     pendingClose?.cancel()
     if state.hovering { state.hovering = false }
@@ -595,7 +609,7 @@ final class OrbitPanel: NSPanel {
     collapsePanels()
   }
 
-  private func prepareForUpdateWindow() {
+  func prepareForModalWindow() {
     // Our panel sits above modal alerts. A normal animated close can leave
     // its full window covering the alert until the modal loop exits.
     collapsePanels()

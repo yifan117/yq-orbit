@@ -104,16 +104,21 @@ struct LyricsView: View {
       }
       Button("Load timed lyrics (.lrc)…") {
         let picker = NSOpenPanel()
-        guard picker.runModal() == .OK, let url = picker.url else { return }
-        guard url.pathExtension.lowercased() == "lrc",
-          let data = try? LimitedFile.read(url, max: 512000)
-        else {
-          lines = []
-          message = "Choose a local .lrc file up to 512 KB."
-          return
+        let source = player.source
+        let track = [player.playback.title, player.playback.artist]
+        OrbitFilePanels.shared.present(picker, message: "Load timed lyrics for the current track") { picker in
+          guard let url = picker.url, player.connected, player.source == source,
+            [player.playback.title, player.playback.artist] == track else { return }
+          guard url.pathExtension.lowercased() == "lrc",
+            let data = try? LimitedFile.read(url, max: 512000)
+          else {
+            lines = []
+            message = "Choose a local .lrc file up to 512 KB."
+            return
+          }
+          lines = Lyric.parse(String(decoding: data, as: UTF8.self))
+          message = lines.isEmpty ? "No timed lines found" : ""
         }
-        lines = Lyric.parse(String(decoding: data, as: UTF8.self))
-        message = lines.isEmpty ? "No timed lines found" : ""
       }.disabled(!player.connected).foregroundStyle(peach)
       Text(message)
     }.onAppear { player.visible(viewer, true) }.onDisappear { player.visible(viewer, false) }

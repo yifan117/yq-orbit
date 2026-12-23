@@ -94,7 +94,7 @@ import Testing
 }
 
 extension UpdateTests {
-  @Test func manualAndBlockedChecksClearThePanelBeforeActivating() async {
+  @Test func onlyChecksThatPresentAWindowCollapseTheNotchAndActivate() async {
     for available in [true, false] {
       let updates = OrbitUpdates()
       let probe = UpdateProbe()
@@ -103,7 +103,7 @@ extension UpdateTests {
       await updates.presentCheck(probe, attempts: 0, activate: { probe.actions.append("activate") }) {
         probe.actions.append("blocked")
       }
-      #expect(probe.actions == ["clear", "activate", available ? "manual" : "blocked"])
+      #expect(probe.actions == (available ? ["clear", "activate", "manual"] : ["blocked"]))
       updates.standardUserDriverWillShowModalAlert()
       #expect(probe.actions.last == "clear")
     }
@@ -154,7 +154,7 @@ extension UpdateTests {
     await updates.presentCheck(probe, attempts: 0, activate: { probe.actions.append("focus") }) {
       probe.actions.append("blocked")
     }
-    #expect(probe.actions == ["focus", "blocked"])
+    #expect(probe.actions == ["blocked"])
     #expect(!updates.waitingForCheck)
   }
 

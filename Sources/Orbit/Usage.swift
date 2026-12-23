@@ -120,20 +120,22 @@ private struct ImportUsageView: View {
           Spacer()
           Button("Import…") {
             let panel = NSOpenPanel()
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            items[name] = nil
-            importing = name
-            message = "Reading \(name) export…"
-            Task {
-              defer { importing = nil }
-              let count = await Task.detached(priority: .utility) {
-                (try? LimitedFile.read(url, max: 16_000_000)).flatMap(Usage.tokens)
-              }.value
-              if let count {
-                items[name] = count
-                message = "File totals only · import again to refresh"
-              } else {
-                message = "Couldn’t read \(name) totals. Check the format and 16 MB limit."
+            OrbitFilePanels.shared.present(panel, message: "Import \(name) token usage") { panel in
+              guard let url = panel.url else { return }
+              items[name] = nil
+              importing = name
+              message = "Reading \(name) export…"
+              Task {
+                defer { importing = nil }
+                let count = await Task.detached(priority: .utility) {
+                  (try? LimitedFile.read(url, max: 16_000_000)).flatMap(Usage.tokens)
+                }.value
+                if let count {
+                  items[name] = count
+                  message = "File totals only · import again to refresh"
+                } else {
+                  message = "Couldn’t read \(name) totals. Check the format and 16 MB limit."
+                }
               }
             }
           }.foregroundStyle(peach).disabled(importing != nil)

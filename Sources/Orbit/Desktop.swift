@@ -84,16 +84,18 @@ struct AppearanceView: View {
         Button("Choose idle animation…") {
           let panel = NSOpenPanel()
           panel.allowedContentTypes = [.json]
-          guard panel.runModal() == .OK, let url = panel.url else { return }
-          guard let data = try? LimitedFile.read(url, max: 512000),
-            IdleAnimation.validated(data) != nil
-          else {
-            error = "Choose a vector Lottie JSON under 512 KB without linked assets."
-            return
+          OrbitFilePanels.shared.present(panel, message: "Choose an idle animation for Orbit") { panel in
+            guard let url = panel.url else { return }
+            guard let data = try? LimitedFile.read(url, max: 512000),
+              IdleAnimation.validated(data) != nil
+            else {
+              error = "Choose a vector Lottie JSON under 512 KB without linked assets."
+              return
+            }
+            error = ""
+            state.idleData = data
+            state.preferences?.set(data, forKey: "idleData")
           }
-          error = ""
-          state.idleData = data
-          state.preferences?.set(data, forKey: "idleData")
         }.buttonStyle(Chip())
         Button("Reset appearance") {
           OrbitHighlight.shared.choose("Peach", in: state.preferences)

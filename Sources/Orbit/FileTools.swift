@@ -93,12 +93,39 @@ enum Conversion {
   }
 }
 
+/// The notch is a transient, nonactivating panel. Keep the system picker independent
+/// so closing the notch cannot strand a sheet or block every other Orbit window.
+@MainActor final class OrbitFilePanels {
+  static let shared = OrbitFilePanels()
+  private(set) var active: NSSavePanel?
+
+  func present<Panel: NSSavePanel>(
+    _ panel: Panel, message: String, accept: @escaping @MainActor (Panel) -> Void
+  ) {
+    NSApp.activate(ignoringOtherApps: true)
+    // A second click brings back the original request. Never replace its destination.
+    if let active {
+      active.makeKeyAndOrderFront(nil)
+      return
+    }
+    active = panel
+    panel.message = message
+    panel.begin { [weak self, weak panel] response in
+      guard let self, let panel, self.active === panel else { return }
+      self.active = nil
+      if response == .OK { accept(panel) }
+    }
+  }
+}
+
 extension OrbitState {
   func pickFiles() {
     let picker = NSOpenPanel()
     picker.canChooseDirectories = true
     picker.allowsMultipleSelection = true
-    if picker.runModal() == .OK { addFiles(picker.urls) }
+    OrbitFilePanels.shared.present(picker, message: "Add files or folders to Orbit Shelf") { [self] in
+      addFiles($0.urls)
+    }
   }
 
   func sampleColor() {
@@ -140,7 +167,13 @@ extension OrbitState {
     save.nameFieldStringValue =
       url.deletingPathExtension().lastPathComponent + " copy."
       + (type.preferredFilenameExtension ?? "zip")
-    guard save.runModal() == .OK, let output = save.url else { return }
+    OrbitFilePanels.shared.present(save, message: "Export a copy of " + url.lastPathComponent) { [self] in
+      guard let output = $0.url else { return }
+      export(url, as: type, to: output)
+    }
+  }
+
+  private func export(_ url: URL, as type: UTType, to output: URL) {
     guard Conversion.safeTarget(output, for: url) else {
       notify("exclamationmark.triangle", "Choose a new file outside the source", nil)
       return
