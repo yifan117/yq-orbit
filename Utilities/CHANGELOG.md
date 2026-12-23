@@ -1,5 +1,11 @@
 # Orbit Utilities
 
+## [0.2.13-beta.23.1]
+
+### Fixed
+
+- When Orbit Utilities needs a restart after an update, choose Later or Restart Utilities directly in the notch. You can keep using Orbit while you decide.
+
 ## [0.2.13-beta.23]
 
 ### Added
