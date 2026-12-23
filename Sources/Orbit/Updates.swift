@@ -23,6 +23,7 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
 
   // This must run synchronously before Sparkle enters AppKit's modal event loop.
   var prepareForUpdateWindow: (() -> Void)?
+  var reportBlockedCheck: (() -> Void)?
   private var controller: SPUStandardUpdaterController?
   @Published private(set) var enabled = false
   @Published private(set) var ready: String?
@@ -74,11 +75,7 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
     // accessory app, so clicking its nonactivating panel need not activate it.
     Task { @MainActor in
       await presentCheck(updater, activate: { NSApp.activate(ignoringOtherApps: true) }) {
-        let alert = NSAlert()
-        alert.messageText = "Orbit can’t start another update check yet."
-        alert.informativeText = "An update may already be running. Try Check for Updates again in a moment."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        reportBlockedCheck?()
       }
     }
   }
@@ -97,9 +94,10 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
       do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
     }
     guard !Task.isCancelled else { return }
+    // A busy check only posts a notice. Leave the current tool and keyboard focus alone.
+    guard updater.canCheckForUpdates else { blocked(); return }
     prepareForUpdateWindow?()
     activate()
-    guard updater.canCheckForUpdates else { blocked(); return }
     updater.checkForUpdates()
   }
 

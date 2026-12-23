@@ -38,6 +38,32 @@ enum UtilitiesUpdate {
   nonisolated static let identifier = "com.yqsoftware.utilities"
   @Published private(set) var error = ""
   private var launchRevision = 0
+
+  final class RestartRequest {
+    let route: String
+    let application: NSRunningApplication
+
+    init(route: String, application: NSRunningApplication) {
+      self.route = route
+      self.application = application
+    }
+  }
+  @Published private(set) var restartRequest: RestartRequest?
+
+  // A modal alert blocks every notch control, even when the alert is out of sight.
+  func canRestart(_ application: NSRunningApplication, route: String, approved: RestartRequest?) -> Bool {
+    if let approved, approved.route == route, approved.application == application { return true }
+    restartRequest = RestartRequest(route: route, application: application)
+    return false
+  }
+
+  func respond(to request: RestartRequest, restart: Bool) {
+    guard request === restartRequest else { return }
+    restartRequest = nil
+    // Recheck the signature and running process after the user has finished their work.
+    if restart { launch(route: request.route, approved: request) }
+  }
+
   var bundle: URL? {
     let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(Tool.utilities.rawValue).app")
     return FileManager.default.fileExists(atPath: url.path) ? url : nil
@@ -83,7 +109,8 @@ enum UtilitiesUpdate {
   func discover() { launch(route: "discover") }
   func open() { launch(route: "tools") }
   func openAudio() { launch(route: "audio") }
-  private func confirmCurrentUtilities(in bundle: URL, revision: Int) async -> Bool {
+  private func confirmCurrentUtilities(in bundle: URL, revision: Int, route: String,
+                                       approved: RestartRequest?) async -> Bool {
     let executable = bundle.appendingPathComponent("Contents/MacOS/OrbitUtilities")
     let modified = try? executable.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     guard let old = NSRunningApplication.runningApplications(withBundleIdentifier: Self.identifier)
@@ -91,14 +118,7 @@ enum UtilitiesUpdate {
                                                   launched: $0.launchDate, modified: modified) })
     else { return true }
 
-    let alert = NSAlert()
-    alert.messageText = "Restart Orbit Utilities to finish updating?"
-    alert.informativeText = "An older copy is still running. Save any edits and finish recordings before restarting Utilities. Orbit will stay open."
-    alert.addButton(withTitle: "Restart Utilities")
-    alert.addButton(withTitle: "Later")
-    alert.buttons[0].keyEquivalent = ""
-    alert.buttons[1].keyEquivalent = "\r"
-    guard alert.runModal() == .alertFirstButtonReturn, revision == launchRevision else { return false }
+    guard canRestart(old, route: route, approved: approved) else { return false }
     // Use a normal quit request so Utilities can decline or finish pending work.
     if !old.isTerminated { _ = old.terminate() }
     for _ in 0..<50 {
@@ -110,7 +130,8 @@ enum UtilitiesUpdate {
     return false
   }
 
-  private func launch(route: String) {
+  private func launch(route: String, approved: RestartRequest? = nil) {
+    restartRequest = nil
     error = ""
     launchRevision += 1
     let revision = launchRevision
@@ -125,7 +146,7 @@ enum UtilitiesUpdate {
         self.error = "The workspace signature does not match Orbit. Reinstall the matching signed build."
         return
       }
-      guard await self.confirmCurrentUtilities(in: bundle, revision: revision),
+      guard await self.confirmCurrentUtilities(in: bundle, revision: revision, route: route, approved: approved),
         self.launchRevision == revision else { return }
       let configuration = NSWorkspace.OpenConfiguration()
       configuration.arguments = ["--orbit-" + route]
@@ -139,6 +160,25 @@ enum UtilitiesUpdate {
     }
   }
 
+}
+
+struct UtilitiesRestartNotice: View {
+  let utilities: OrbitUtilities
+  let request: OrbitUtilities.RestartRequest
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("Restart Orbit Utilities to finish updating?").font(.headline)
+      Text("Save edits and finish recordings first. Orbit will stay open.")
+        .font(.caption).foregroundStyle(secondaryInk).fixedSize(horizontal: false, vertical: true)
+      HStack {
+        Button("Later") { utilities.respond(to: request, restart: false) }.buttonStyle(Chip())
+        Button("Restart Utilities") { utilities.respond(to: request, restart: true) }
+          .buttonStyle(Chip(selected: true))
+      }
+    }
+    .padding(10).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+  }
 }
 
 struct UtilitiesView: View {

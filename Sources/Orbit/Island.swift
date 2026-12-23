@@ -343,6 +343,7 @@ struct IslandView: View {
     }
     .foregroundStyle(.white).buttonStyle(.plain).preferredColorScheme(.dark)
     .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+      guard NSApp.modalWindow == nil else { return false }
       state.hovering = false
       state.select(.shelf, reduceMotion: reduceMotion || !state.expanded)
       state.expanded = true

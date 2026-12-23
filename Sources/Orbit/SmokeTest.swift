@@ -1,6 +1,7 @@
 #if DEBUG
   import AppKit
   import SwiftUI
+  import UniformTypeIdentifiers
 
   private actor PlaybackProbe {
     var commands: [PlaybackBridge.Request] = []
@@ -426,6 +427,49 @@
       print("Native tool editors, cleanup preview, comparison, world slider and draft retention passed")
     }
 
+    private func checkFilePanels() async {
+      let panels = OrbitFilePanels.shared
+      let originalFiles = state.files
+      let originalTab = state.tab
+      func waitFor(_ condition: () -> Bool) async {
+        for _ in 0..<100 {
+          if condition() { return }
+          try? await Task.sleep(for: .milliseconds(50))
+        }
+        preconditionFailure("File panel did not settle")
+      }
+      state.select(.shelf, reduceMotion: true)
+      toggleIsland()
+      await waitFor { state.panelMounted }
+      state.pickFiles()
+      guard let open = panels.active as? NSOpenPanel else { preconditionFailure("No Shelf picker") }
+      await waitFor { open.isVisible }
+      precondition(NSApp.modalWindow == nil && open.allowsMultipleSelection && open.canChooseDirectories)
+      shortcuts.addApplication()
+      precondition(panels.active === open && open.message.contains("Shelf"))
+      toggleIsland()
+      await waitFor { !state.panelMounted }
+      precondition(open.isVisible)
+      toggleIsland()
+      await waitFor { state.panelMounted }
+      open.cancel(nil)
+      await waitFor { panels.active == nil }
+      precondition(state.files == originalFiles && state.expanded)
+
+      let input = URL(fileURLWithPath: "example.txt")
+      state.export(input, as: .zip)
+      guard let save = panels.active else { preconditionFailure("No export picker") }
+      await waitFor { save.isVisible }
+      precondition(NSApp.modalWindow == nil && save.nameFieldStringValue == "example copy.zip")
+      toggleIsland()
+      await waitFor { !state.panelMounted }
+      save.cancel(nil)
+      await waitFor { panels.active == nil }
+      precondition(state.files == originalFiles)
+      state.select(originalTab, reduceMotion: true)
+      print("Open and Save panels stayed modeless through duplicate requests, collapse and cancellation")
+    }
+
     func smokeTest() async {
       func settle() async { try? await Task.sleep(for: .milliseconds(350)) }
       precondition(!state.expanded && !state.panelMounted, "Notch should launch collapsed")
@@ -444,6 +488,11 @@
         precondition(notch.level > .statusBar)
       }
       checkAttachment()
+      await checkFilePanels()
+      if CommandLine.arguments.contains("--dialogs-only") {
+        NSApp.terminate(nil)
+        return
+      }
       precondition(responds(to: NSSelectorFromString("mouseEntered:")))
       precondition(responds(to: NSSelectorFromString("mouseExited:")))
       state.hovering = true
@@ -485,8 +534,10 @@
       alert.addButton(withTitle: "OK")
       let modal = NSApp.beginModalSession(for: alert.window)
       _ = NSApp.runModalSession(modal)
+      precondition(notch.worksWhenModal && NSApp.modalWindow === alert.window)
       enterNotch()
       toggleIsland()
+      _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
       precondition(!state.expanded && !state.hovering && !notch.frame.intersects(alert.window.frame))
       NSApp.endModalSession(modal)
       alert.window.orderOut(nil)
@@ -495,6 +546,7 @@
       toggleIsland()
       await settle()
       precondition(state.expanded && state.tab == previousTab && notch.frame == initial)
+      precondition(!notch.worksWhenModal)
       print("Maximum notch clears modal alert, suppresses hover and reopens after dismissal")
       for tab in [Tab.music, .focus, .awake] {
         state.select(tab, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)

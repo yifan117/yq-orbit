@@ -242,13 +242,14 @@ enum Placement: String, CaseIterable {
     picker.directoryURL = URL(fileURLWithPath: "/Applications")
     picker.allowedContentTypes = [.applicationBundle]
     picker.prompt = "Add shortcut"
-    guard picker.runModal() == .OK, let url = picker.url, let item = Shortcut.application(at: url)
-    else { return }
-    if !items.contains(where: { $0.id == item.id }) {
-      items.append(item)
-      remember(item)
+    OrbitFilePanels.shared.present(picker, message: "Add a menu bar shortcut") { [self] picker in
+      guard let url = picker.url, let item = Shortcut.application(at: url) else { return }
+      if !items.contains(where: { $0.id == item.id }) {
+        items.append(item)
+        remember(item)
+      }
+      place(item, .overflow)
     }
-    place(item, .overflow)
   }
 
   // Address only the selected app and a single unambiguous status item.
